@@ -5,8 +5,8 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | ID | Propietario | Estado | Dependencias | Fase |
 | --- | --- | --- | --- | --- |
 | [C-001](C-001.md) | Codex | DONE | — | 0 |
-| [C-002](C-002.md) | Codex | READY | [C-001](C-001.md) | 0 |
-| [A-001](A-001.md) | Antigravity | READY | [C-001](C-001.md) | 0 |
+| [C-002](C-002.md) | Codex | REVIEW | [C-001](C-001.md) | 0 |
+| [A-001](A-001.md) | Antigravity | REVIEW | [C-001](C-001.md) | 0 |
 | [A-002](A-002.md) | Antigravity | TODO | [C-002](C-002.md), [A-001](A-001.md) | 0 |
 | [C-003](C-003.md) | Codex | TODO | [C-002](C-002.md), [A-002](A-002.md) | 0 |
 | [C-010](C-010.md) | Codex | TODO | [C-003](C-003.md) | 1 |
