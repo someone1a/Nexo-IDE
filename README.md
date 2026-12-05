@@ -1,5 +1,6 @@
 <div align="center">
 
+![Logotipo de Nexo IDE](assets/logo.png)   
 # Nexo IDE
 
 **A native code editor built in Rust.**
