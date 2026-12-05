@@ -1,0 +1,700 @@
+//! Workspace file explorer state and non-blocking core storage boundary (`A-012`).
+//!
+//! Defines a `WorkspaceBackend` trait aligned with `nexo-workspace` (`C-012`) and
+//! `nexo-contracts::ServiceError` (`C-002`) so disk operations execute off the GPUI render
+//! thread, detect external modifications, expose `.nexo-save-*` recovery paths, and never
+//! delete recoverable `.nexo-save-*` snapshots.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nexo_contracts::ServiceError;
+
+pub const RECOVERY_DIR_PREFIX: &str = ".nexo-save-";
+static NEXT_RECOVERY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn is_recovery_dir_name(name: &str) -> bool {
+    name.starts_with(RECOVERY_DIR_PREFIX)
+}
+
+pub fn path_is_inside_recovery(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(s) => is_recovery_dir_name(&s.to_string_lossy()),
+        _ => false,
+    })
+}
+
+pub fn normalize_rel_display(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceEntryKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceEntry {
+    pub name: String,
+    pub kind: WorkspaceEntryKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenedWorkspaceFile {
+    pub relative_path: PathBuf,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveOutcome {
+    pub relative_path: PathBuf,
+    pub saved_text: String,
+    pub recovery: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveFailure {
+    pub cause: ServiceError,
+    pub recovery: Option<PathBuf>,
+}
+
+/// Core workspace storage boundary matching `nexo_workspace::WorkspaceFiles`.
+pub trait WorkspaceBackend: Send + Sync {
+    fn workspace_name(&self) -> &str;
+    fn entries(&self, relative: &Path) -> Result<Vec<WorkspaceEntry>, ServiceError>;
+    fn read(&self, relative: &Path) -> Result<OpenedWorkspaceFile, ServiceError>;
+    fn save(
+        &self,
+        relative: &Path,
+        expected_baseline: &str,
+        text: String,
+    ) -> Result<SaveOutcome, SaveFailure>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryItem {
+    pub dir_path: PathBuf,
+    pub previous_path: PathBuf,
+    pub has_previous: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplorerRow {
+    pub relative_path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub kind: WorkspaceEntryKind,
+    pub expanded: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExplorerState {
+    pub workspace_name: String,
+    nodes_by_dir: BTreeMap<PathBuf, Vec<WorkspaceEntry>>,
+    expanded_dirs: BTreeSet<PathBuf>,
+    pub visible_rows: Vec<ExplorerRow>,
+    pub selected_path: Option<PathBuf>,
+    pub recovery_items: Vec<RecoveryItem>,
+    pub show_recovery: bool,
+    pub loading_dir: Option<PathBuf>,
+    pub last_error: Option<String>,
+}
+
+impl ExplorerState {
+    pub fn new(workspace_name: impl Into<String>) -> Self {
+        let mut expanded_dirs = BTreeSet::new();
+        expanded_dirs.insert(PathBuf::new());
+        Self {
+            workspace_name: workspace_name.into(),
+            nodes_by_dir: BTreeMap::new(),
+            expanded_dirs,
+            visible_rows: Vec::new(),
+            selected_path: None,
+            recovery_items: Vec::new(),
+            show_recovery: false,
+            loading_dir: None,
+            last_error: None,
+        }
+    }
+
+    pub fn is_expanded(&self, dir: &Path) -> bool {
+        self.expanded_dirs.contains(dir)
+    }
+
+    pub fn has_loaded_dir(&self, dir: &Path) -> bool {
+        self.nodes_by_dir.contains_key(dir)
+    }
+
+    /// Applies one directory listing fetched on a worker thread, separating `.nexo-save-*`
+    /// recovery directories safely without deleting them.
+    pub fn apply_directory_listing(
+        &mut self,
+        dir: &Path,
+        entries: Vec<WorkspaceEntry>,
+        discovered_recoveries: Vec<RecoveryItem>,
+    ) {
+        let regular: Vec<WorkspaceEntry> = entries
+            .into_iter()
+            .filter(|e| !(e.kind == WorkspaceEntryKind::Directory && is_recovery_dir_name(&e.name)))
+            .collect();
+        self.nodes_by_dir.insert(dir.to_path_buf(), regular);
+
+        // Merge recovery items discovered under `dir` while preserving items from other dirs.
+        self.recovery_items
+            .retain(|item| item.dir_path.parent().unwrap_or(Path::new("")) != dir);
+        self.recovery_items.extend(discovered_recoveries);
+        self.recovery_items
+            .sort_by(|a, b| a.dir_path.cmp(&b.dir_path));
+
+        if self.loading_dir.as_deref() == Some(dir) {
+            self.loading_dir = None;
+        }
+        self.last_error = None;
+        self.rebuild_visible_rows();
+    }
+
+    pub fn collapse_dir(&mut self, dir: &Path) {
+        if !dir.as_os_str().is_empty() {
+            self.expanded_dirs.remove(dir);
+            self.rebuild_visible_rows();
+        }
+    }
+
+    pub fn expand_dir(&mut self, dir: &Path) {
+        self.expanded_dirs.insert(dir.to_path_buf());
+        self.rebuild_visible_rows();
+    }
+
+    pub fn toggle_dir(&mut self, dir: &Path) -> bool {
+        let now_expanded = if self.expanded_dirs.contains(dir) {
+            self.expanded_dirs.remove(dir);
+            false
+        } else {
+            self.expanded_dirs.insert(dir.to_path_buf());
+            true
+        };
+        self.rebuild_visible_rows();
+        now_expanded
+    }
+
+    pub fn selected_row(&self) -> Option<&ExplorerRow> {
+        let sel = self.selected_path.as_ref()?;
+        self.visible_rows.iter().find(|r| &r.relative_path == sel)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.visible_rows.is_empty() {
+            self.selected_path = None;
+            return;
+        }
+        let current = self.selected_path.as_ref().and_then(|sel| {
+            self.visible_rows
+                .iter()
+                .position(|r| &r.relative_path == sel)
+        });
+        let next_idx = match current {
+            None => 0,
+            Some(idx) => {
+                let raw = idx as isize + delta;
+                raw.clamp(0, (self.visible_rows.len() - 1) as isize) as usize
+            }
+        };
+        self.selected_path = Some(self.visible_rows[next_idx].relative_path.clone());
+    }
+
+    pub fn move_selection_edge(&mut self, end: bool) {
+        if let Some(row) = if end {
+            self.visible_rows.last()
+        } else {
+            self.visible_rows.first()
+        } {
+            self.selected_path = Some(row.relative_path.clone());
+        }
+    }
+
+    pub fn rebuild_visible_rows(&mut self) {
+        self.visible_rows.clear();
+        let root = PathBuf::new();
+        self.push_dir_rows(&root, 0);
+        if self.selected_path.is_none()
+            && let Some(first) = self.visible_rows.first()
+        {
+            self.selected_path = Some(first.relative_path.clone());
+        }
+    }
+
+    fn push_dir_rows(&mut self, dir: &Path, depth: usize) {
+        let Some(entries) = self.nodes_by_dir.get(dir).cloned() else {
+            return;
+        };
+        let mut sorted = entries;
+        sorted.sort_by(|a, b| {
+            let a_dir = a.kind == WorkspaceEntryKind::Directory;
+            let b_dir = b.kind == WorkspaceEntryKind::Directory;
+            b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))
+        });
+
+        for entry in sorted {
+            let rel = if dir.as_os_str().is_empty() {
+                PathBuf::from(&entry.name)
+            } else {
+                dir.join(&entry.name)
+            };
+            let is_dir = entry.kind == WorkspaceEntryKind::Directory;
+            let expanded = is_dir && self.expanded_dirs.contains(&rel);
+            self.visible_rows.push(ExplorerRow {
+                relative_path: rel.clone(),
+                name: entry.name,
+                depth,
+                kind: entry.kind,
+                expanded,
+            });
+            if expanded {
+                self.push_dir_rows(&rel, depth + 1);
+            }
+        }
+    }
+}
+
+/// Loads one directory and collects `.nexo-save-*` recovery metadata off the UI thread.
+pub fn fetch_directory_snapshot(
+    backend: &dyn WorkspaceBackend,
+    dir: &Path,
+) -> Result<(Vec<WorkspaceEntry>, Vec<RecoveryItem>), ServiceError> {
+    let entries = backend.entries(dir)?;
+    let mut recoveries = Vec::new();
+    for entry in &entries {
+        if entry.kind == WorkspaceEntryKind::Directory && is_recovery_dir_name(&entry.name) {
+            let dir_path = if dir.as_os_str().is_empty() {
+                PathBuf::from(&entry.name)
+            } else {
+                dir.join(&entry.name)
+            };
+            let previous_path = dir_path.join("previous");
+            let has_previous = backend
+                .entries(&dir_path)
+                .map(|sub| {
+                    sub.iter()
+                        .any(|s| s.name == "previous" && s.kind == WorkspaceEntryKind::File)
+                })
+                .unwrap_or(false);
+            recoveries.push(RecoveryItem {
+                dir_path,
+                previous_path,
+                has_previous,
+            });
+        }
+    }
+    Ok((entries, recoveries))
+}
+
+#[derive(Clone, Debug)]
+enum StoredNode {
+    File(String),
+    Symlink,
+}
+
+#[derive(Default)]
+struct MemoryFsState {
+    nodes: BTreeMap<PathBuf, StoredNode>,
+    dirs: BTreeSet<PathBuf>,
+    forced_failures: BTreeMap<PathBuf, (ServiceError, bool)>,
+}
+
+/// Thread-safe in-memory workspace backend preserving `C-012` save/recovery/conflict semantics
+/// for UI verification while `crates/ui` awaits shared Cargo `Grant` or `crates/app` wiring.
+pub struct InMemoryWorkspaceBackend {
+    name: String,
+    state: Mutex<MemoryFsState>,
+}
+
+impl InMemoryWorkspaceBackend {
+    pub fn empty(name: impl Into<String>) -> Self {
+        let mut dirs = BTreeSet::new();
+        dirs.insert(PathBuf::new());
+        Self {
+            name: name.into(),
+            state: Mutex::new(MemoryFsState {
+                nodes: BTreeMap::new(),
+                dirs,
+                forced_failures: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub fn demo_workspace() -> Arc<Self> {
+        let backend = Arc::new(Self::empty("Nexo-IDE"));
+        backend.insert_file(
+            "README.md",
+            "# Nexo IDE\n\nEspacio de trabajo nativo en Rust + GPUI.\n\
+             Soporte completo UTF-8 (áéíóú ñ 🚀), detección de cambios externos y recuperación segura `.nexo-save-*`.\n",
+        );
+        backend.insert_file(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/contracts\", \"crates/editor-core\", \"crates/workspace\", \"crates/ui\"]\n",
+        );
+        backend.insert_file(
+            "src/main.rs",
+            "// Archivo principal de demostración\nfn main() {\n    println!(\"Hola Nexo IDE 🚀\");\n}\n",
+        );
+        backend.insert_file(
+            "src/editor.rs",
+            "pub struct Cursor {\n    pub line: usize,\n    pub col: usize,\n}\n\n\
+             pub fn saludo() -> &'static str {\n    \"Edición fluida sin WebView\"\n}\n",
+        );
+        backend.insert_file(
+            "themes/nexo-obsidian.json",
+            "{\n  \"id\": \"nexo-obsidian\",\n  \"name\": \"Nexo Obsidian\"\n}\n",
+        );
+        backend.insert_file(
+            "src/.nexo-save-1042-0/previous",
+            "// Copia previa recuperada antes de un conflicto concurrente\nfn backup() {}\n",
+        );
+        backend.insert_symlink("external-link");
+        backend
+    }
+
+    pub fn insert_file(&self, rel: impl AsRef<Path>, content: impl Into<String>) {
+        let path = normalize_mem_path(rel.as_ref());
+        let mut guard = self.state.lock().expect("lock memory backend");
+        register_parent_dirs(&mut guard.dirs, &path);
+        guard.nodes.insert(path, StoredNode::File(content.into()));
+    }
+
+    pub fn insert_symlink(&self, rel: impl AsRef<Path>) {
+        let path = normalize_mem_path(rel.as_ref());
+        let mut guard = self.state.lock().expect("lock memory backend");
+        register_parent_dirs(&mut guard.dirs, &path);
+        guard.nodes.insert(path, StoredNode::Symlink);
+    }
+
+    pub fn simulate_external_modification(
+        &self,
+        rel: impl AsRef<Path>,
+        new_disk_text: impl Into<String>,
+    ) {
+        self.insert_file(rel, new_disk_text);
+    }
+
+    pub fn force_next_save_failure(
+        &self,
+        rel: impl AsRef<Path>,
+        cause: ServiceError,
+        create_recovery: bool,
+    ) {
+        let path = normalize_mem_path(rel.as_ref());
+        let mut guard = self.state.lock().expect("lock memory backend");
+        guard.forced_failures.insert(path, (cause, create_recovery));
+    }
+
+    pub fn disk_text(&self, rel: impl AsRef<Path>) -> Option<String> {
+        let path = normalize_mem_path(rel.as_ref());
+        let guard = self.state.lock().expect("lock memory backend");
+        match guard.nodes.get(&path) {
+            Some(StoredNode::File(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl WorkspaceBackend for InMemoryWorkspaceBackend {
+    fn workspace_name(&self) -> &str {
+        &self.name
+    }
+
+    fn entries(&self, relative: &Path) -> Result<Vec<WorkspaceEntry>, ServiceError> {
+        check_relative_path(relative)?;
+        let target = normalize_mem_path(relative);
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| ServiceError::Io(io::ErrorKind::Other))?;
+        if !guard.dirs.contains(&target) {
+            return Err(ServiceError::NotFound);
+        }
+
+        let mut seen: BTreeMap<String, WorkspaceEntryKind> = BTreeMap::new();
+        for dir in &guard.dirs {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if dir.parent().unwrap_or(Path::new("")) == target
+                && let Some(name) = dir.file_name()
+            {
+                seen.insert(
+                    name.to_string_lossy().into_owned(),
+                    WorkspaceEntryKind::Directory,
+                );
+            }
+        }
+        for (path, node) in &guard.nodes {
+            if path.parent().unwrap_or(Path::new("")) == target
+                && let Some(name) = path.file_name()
+            {
+                let kind = match node {
+                    StoredNode::File(_) => WorkspaceEntryKind::File,
+                    StoredNode::Symlink => WorkspaceEntryKind::Symlink,
+                };
+                seen.insert(name.to_string_lossy().into_owned(), kind);
+            }
+        }
+        Ok(seen
+            .into_iter()
+            .map(|(name, kind)| WorkspaceEntry { name, kind })
+            .collect())
+    }
+
+    fn read(&self, relative: &Path) -> Result<OpenedWorkspaceFile, ServiceError> {
+        check_relative_path(relative)?;
+        let path = normalize_mem_path(relative);
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| ServiceError::Io(io::ErrorKind::Other))?;
+        match guard.nodes.get(&path) {
+            Some(StoredNode::File(text)) => Ok(OpenedWorkspaceFile {
+                relative_path: path,
+                text: text.clone(),
+            }),
+            Some(StoredNode::Symlink) => Err(ServiceError::OutsideWorkspace),
+            None => Err(ServiceError::NotFound),
+        }
+    }
+
+    fn save(
+        &self,
+        relative: &Path,
+        expected_baseline: &str,
+        text: String,
+    ) -> Result<SaveOutcome, SaveFailure> {
+        check_relative_path(relative).map_err(|cause| SaveFailure {
+            cause,
+            recovery: None,
+        })?;
+        if text.as_bytes().contains(&0) {
+            return Err(SaveFailure {
+                cause: ServiceError::UnsupportedContent,
+                recovery: None,
+            });
+        }
+        let path = normalize_mem_path(relative);
+        let mut guard = self.state.lock().map_err(|_| SaveFailure {
+            cause: ServiceError::Io(io::ErrorKind::Other),
+            recovery: None,
+        })?;
+
+        if let Some((cause, with_recovery)) = guard.forced_failures.remove(&path) {
+            let recovery = if with_recovery {
+                let current_disk = match guard.nodes.get(&path) {
+                    Some(StoredNode::File(s)) => s.clone(),
+                    _ => expected_baseline.to_string(),
+                };
+                let rec = make_recovery_path(&path);
+                register_parent_dirs(&mut guard.dirs, &rec);
+                guard
+                    .nodes
+                    .insert(rec.clone(), StoredNode::File(current_disk));
+                Some(rec)
+            } else {
+                None
+            };
+            return Err(SaveFailure { cause, recovery });
+        }
+
+        let current_disk = match guard.nodes.get(&path) {
+            Some(StoredNode::File(s)) => s.clone(),
+            Some(StoredNode::Symlink) => {
+                return Err(SaveFailure {
+                    cause: ServiceError::OutsideWorkspace,
+                    recovery: None,
+                });
+            }
+            None => {
+                return Err(SaveFailure {
+                    cause: ServiceError::ExternalModification,
+                    recovery: None,
+                });
+            }
+        };
+
+        if current_disk != expected_baseline {
+            return Err(SaveFailure {
+                cause: ServiceError::ExternalModification,
+                recovery: None,
+            });
+        }
+
+        let recovery = make_recovery_path(&path);
+        register_parent_dirs(&mut guard.dirs, &recovery);
+        guard
+            .nodes
+            .insert(recovery.clone(), StoredNode::File(current_disk));
+        guard
+            .nodes
+            .insert(path.clone(), StoredNode::File(text.clone()));
+
+        Ok(SaveOutcome {
+            relative_path: path,
+            saved_text: text,
+            recovery,
+        })
+    }
+}
+
+fn make_recovery_path(target: &Path) -> PathBuf {
+    let seq = NEXT_RECOVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = format!("{RECOVERY_DIR_PREFIX}{}-{seq}", std::process::id());
+    target.with_file_name(scratch).join("previous")
+}
+
+fn normalize_mem_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        if let Component::Normal(s) = c {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn register_parent_dirs(dirs: &mut BTreeSet<PathBuf>, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        dirs.insert(dir.to_path_buf());
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+fn check_relative_path(path: &Path) -> Result<(), ServiceError> {
+    if path.components().any(|component| match component {
+        Component::Normal(name) => cfg!(windows) && name.to_string_lossy().contains(':'),
+        _ => true,
+    }) {
+        return Err(ServiceError::OutsideWorkspace);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_lists_separates_nexo_save_without_deleting_it() {
+        let backend = InMemoryWorkspaceBackend::demo_workspace();
+        let mut state = ExplorerState::new(backend.workspace_name());
+
+        let (root_entries, root_rec) =
+            fetch_directory_snapshot(backend.as_ref(), Path::new("")).expect("root snapshot");
+        state.apply_directory_listing(Path::new(""), root_entries, root_rec);
+        assert!(
+            state
+                .visible_rows
+                .iter()
+                .all(|r| !is_recovery_dir_name(&r.name))
+        );
+
+        let (src_entries, src_rec) =
+            fetch_directory_snapshot(backend.as_ref(), Path::new("src")).expect("src snapshot");
+        state.expand_dir(Path::new("src"));
+        state.apply_directory_listing(Path::new("src"), src_entries, src_rec);
+
+        assert!(
+            state
+                .visible_rows
+                .iter()
+                .all(|r| !is_recovery_dir_name(&r.name)),
+            ".nexo-save-* must be hidden from normal file tree"
+        );
+        assert_eq!(state.recovery_items.len(), 1);
+        assert!(state.recovery_items[0].has_previous);
+        let recovered = backend
+            .read(&state.recovery_items[0].previous_path)
+            .expect("recovery file remains readable and undeleted");
+        assert!(recovered.text.contains("Copia previa recuperada"));
+    }
+
+    #[test]
+    fn explorer_keyboard_navigation_expand_collapse_and_open() {
+        let backend = InMemoryWorkspaceBackend::demo_workspace();
+        let mut state = ExplorerState::new(backend.workspace_name());
+        let (root_entries, root_rec) =
+            fetch_directory_snapshot(backend.as_ref(), Path::new("")).unwrap();
+        state.apply_directory_listing(Path::new(""), root_entries, root_rec);
+
+        // Directories sort before files: src, themes, Cargo.toml, README.md, external-link
+        assert_eq!(state.visible_rows[0].name, "src");
+        state.move_selection_edge(false);
+        assert_eq!(state.selected_path, Some(PathBuf::from("src")));
+
+        let (src_entries, src_rec) =
+            fetch_directory_snapshot(backend.as_ref(), Path::new("src")).unwrap();
+        state.expand_dir(Path::new("src"));
+        state.apply_directory_listing(Path::new("src"), src_entries, src_rec);
+
+        state.move_selection(1);
+        assert_eq!(
+            state.selected_path,
+            Some(PathBuf::from("src").join("editor.rs"))
+        );
+
+        state.move_selection_edge(true);
+        assert_eq!(state.selected_path, Some(PathBuf::from("external-link")));
+    }
+
+    #[test]
+    fn backend_save_conflict_creates_recovery_and_preserves_data() {
+        let backend = InMemoryWorkspaceBackend::demo_workspace();
+        let opened = backend.read(Path::new("README.md")).unwrap();
+        let outcome = backend
+            .save(
+                Path::new("README.md"),
+                &opened.text,
+                "# Editado limpio\n".into(),
+            )
+            .expect("initial save succeeds");
+        assert!(path_is_inside_recovery(&outcome.recovery));
+        assert_eq!(
+            backend.disk_text(&outcome.recovery).as_deref(),
+            Some(opened.text.as_str())
+        );
+
+        // External disk edit invalidates caller's old baseline
+        backend.simulate_external_modification("README.md", "# Cambio externo\n");
+        let err = backend
+            .save(
+                Path::new("README.md"),
+                &outcome.saved_text,
+                "# Sobrescritura\n".into(),
+            )
+            .expect_err("must reject external modification");
+        assert_eq!(err.cause, ServiceError::ExternalModification);
+        assert_eq!(
+            backend.disk_text("README.md").as_deref(),
+            Some("# Cambio externo\n")
+        );
+    }
+
+    #[test]
+    fn backend_rejects_symlink_and_nul_content() {
+        let backend = InMemoryWorkspaceBackend::demo_workspace();
+        assert_eq!(
+            backend.read(Path::new("external-link")),
+            Err(ServiceError::OutsideWorkspace)
+        );
+        let opened = backend.read(Path::new("README.md")).unwrap();
+        let err = backend
+            .save(Path::new("README.md"), &opened.text, "bad\0text".into())
+            .expect_err("must reject NUL byte");
+        assert_eq!(err.cause, ServiceError::UnsupportedContent);
+    }
+}

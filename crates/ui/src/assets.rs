@@ -10,6 +10,14 @@ const ICON_ENTRIES: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/ai-spark.svg"),
     ),
     (
+        "icons/chevron-down.svg",
+        include_bytes!("../../../assets/icons/chevron-down.svg"),
+    ),
+    (
+        "icons/chevron-right.svg",
+        include_bytes!("../../../assets/icons/chevron-right.svg"),
+    ),
+    (
         "icons/chevron-up.svg",
         include_bytes!("../../../assets/icons/chevron-up.svg"),
     ),
@@ -28,6 +36,22 @@ const ICON_ENTRIES: &[(&str, &[u8])] = &[
     (
         "icons/extensions.svg",
         include_bytes!("../../../assets/icons/extensions.svg"),
+    ),
+    (
+        "icons/file-code.svg",
+        include_bytes!("../../../assets/icons/file-code.svg"),
+    ),
+    (
+        "icons/file.svg",
+        include_bytes!("../../../assets/icons/file.svg"),
+    ),
+    (
+        "icons/folder-open.svg",
+        include_bytes!("../../../assets/icons/folder-open.svg"),
+    ),
+    (
+        "icons/folder.svg",
+        include_bytes!("../../../assets/icons/folder.svg"),
     ),
     (
         "icons/git-branch.svg",
@@ -50,6 +74,14 @@ const ICON_ENTRIES: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/panel-right.svg"),
     ),
     (
+        "icons/refresh.svg",
+        include_bytes!("../../../assets/icons/refresh.svg"),
+    ),
+    (
+        "icons/save.svg",
+        include_bytes!("../../../assets/icons/save.svg"),
+    ),
+    (
         "icons/search.svg",
         include_bytes!("../../../assets/icons/search.svg"),
     ),
@@ -57,7 +89,29 @@ const ICON_ENTRIES: &[(&str, &[u8])] = &[
         "icons/settings.svg",
         include_bytes!("../../../assets/icons/settings.svg"),
     ),
+    (
+        "icons/warning.svg",
+        include_bytes!("../../../assets/icons/warning.svg"),
+    ),
 ];
+
+/// Declarative filename-to-icon mapping extensible by future icon themes.
+pub fn icon_for_filename(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".rs")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".py")
+        || lower.ends_with(".ps1")
+    {
+        "icons/file-code.svg"
+    } else {
+        "icons/file.svg"
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NexoAssets;
@@ -95,7 +149,7 @@ mod tests {
     fn all_original_svg_icons_load_cleanly() {
         let assets = NexoAssets;
         let listed = assets.list("icons").expect("list icons");
-        assert_eq!(listed.len(), 13);
+        assert_eq!(listed.len(), 22);
 
         for (path, _) in ICON_ENTRIES {
             let bytes = assets
