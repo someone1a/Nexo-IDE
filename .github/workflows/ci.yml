@@ -1,0 +1,55 @@
+name: Rust
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4.3.1
+        with:
+          persist-credentials: false
+      - name: Configure MSVC and Windows SDK
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ Build Tools not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+          $paths = @($env:Path -split ';' | Where-Object { $_ } | Select-Object -Unique)
+          [array]::Reverse($paths)
+          $paths >> $env:GITHUB_PATH
+          Get-Command link.exe, rc.exe, fxc.exe -ErrorAction Stop
+      - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
+      - run: cargo +stable-x86_64-pc-windows-msvc metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
+      - run: cargo +stable-x86_64-pc-windows-msvc fmt --all -- --check
+      - run: cargo +stable-x86_64-pc-windows-msvc check --workspace --locked --all-targets
+      - run: cargo +stable-x86_64-pc-windows-msvc clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo +stable-x86_64-pc-windows-msvc test --workspace --locked
+      - run: cargo +stable-x86_64-pc-windows-msvc build --workspace --release --locked
+
+  portable-core:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4.3.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked -p nexo-app -p nexo-contracts --all-targets -- -D warnings
+      - run: cargo +stable test --locked -p nexo-app -p nexo-contracts
