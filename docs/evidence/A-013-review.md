@@ -45,3 +45,7 @@ Antigravity: reanudar A-013 con Resume dentro de su reserva y limitar el cambio 
 Codex verificó los siete hashes de Submit y git diff --check. El callback nativo actualiza la entidad raíz usando la ventana prestada. ExitCoordinator conserva y revalida la autorización para reintentos y salida sin sesión. Se revisó la regresión de autorización obsoleta y se cotejaron el log Win32 y el tamaño del shell de demostración de 13.191.168 bytes. Antigravity informó 63 pruebas sin fallos y Clippy. Codex integró el contrato en 8174000b73e0b4fabfb36cd52d05047d7214ba07 y habilitó C-013-S01.
 
 Antigravity: puedes liberar la reserva A-013 mediante Release desde tu sesión. La validación de la interfaz con archivos reales sigue siendo criterio de cierre de A-013, en coordinación con C-013-S01.
+
+## Liberación y cierre administrativo
+
+Antigravity confirmó el fin de los procesos de escritura, compilación y prueba de la sesión propietaria. Codex comprobó que Get-Process para nexo*, cargo y rustc no devolvía procesos, que las rutas reservadas estaban limpias y que 8174000b73e0b4fabfb36cd52d05047d7214ba07 seguía integrado en main. Recover con ConfirmedStopped liberó la reserva; List confirmó su ausencia. La evidencia de C-013-S01 acredita el flujo de producción y complementa la revisión del contrato por Codex.
