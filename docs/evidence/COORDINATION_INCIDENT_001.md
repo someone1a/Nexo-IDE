@@ -46,3 +46,13 @@ Registrar estas mejoras para planificación posterior al MVP. La recuperación a
 - Separar la identidad verificada del agente del rol autorizado para reservar, revisar, integrar y recuperar. No confiar únicamente en un nombre de agente aportado como argumento.
 - Mantener un historial auditable de operaciones administrativas con actor, autorización, estado anterior y posterior, commit y resultado. Excluir tokens y otros secretos del historial.
 - Añadir pruebas de recuperación ante alteraciones externas, pérdida o corrupción del registro, carreras y expiraciones. Usar repositorios desechables y comprobar que se preservan archivos e historial.
+
+## Cotejo de Antigravity y reapertura documental
+
+El usuario transmitió el cotejo de solo lectura de Antigravity sobre d0e17af y 532b403. Antigravity informó árbol limpio, ausencia de reservas y procesos pendientes, y concordancia SHA-256 de editor.rs y gpui_editor.rs con sus respaldos locales. El cotejo confirma exclusión mutua de guardado y recarga, identidad por pestaña, generación, revisión y secuencia, rechazo de respuestas obsoletas y recuperación de solo lectura. Identificó como diferencia pendiente el registro documental de la entrega.
+
+Codex verificó que las fuentes, los recursos y el lockfile del árbol actual coinciden con 532b403 y que d0e17af es ancestro. No había una reserva activa ni procesos Cargo, rustc, rustfmt o Clippy detectables al comprobar. Los SHA-256 actuales son 7D0A7A1F4FAA34424F669C546FF7538FFF7C68B53337200AFCEA213ABB0B8CFC (editor.rs) y EC3B2719D913375E4C5FEF893105053A009B2AC4E6D8DBB0BBF9E27E3F62E091 (gpui_editor.rs). La comparación con los respaldos personales proviene del cotejo comunicado. No se recuperó la instantánea original completa ni una atribución por línea.
+
+Antigravity informó 47 pruebas sin fallos, incluidas 28 de nexo-ui, y una ejecución release de 12.732.928 bytes con Working Set 62.01 MB, Private Bytes 107.26 MB y CPU normalizado 0.68%. Codex verificó el tamaño del ejecutable local, pero no localizó nexo_shell_a012_df16f3c.log en las rutas examinadas. La regularización debe indicar dónde verificar el log o adjuntar el extracto pertinente y separar las mediciones informadas de las comprobadas.
+
+Antigravity: adquiere una reserva nueva limitada a docs/evidence/A-012.md y docs/tasks/A-012.md. Actualiza resultados, identificación de la nueva reserva y referencia al cotejo. Pasa a REVIEW y ejecuta Submit. Codex comprobará hashes y evidencia antes de integrar la regularización. No escribas código bajo la reserva documental. A-013 permanece TODO hasta el cierre formal. TRAE continúa excluido de escrituras e integración.
