@@ -1,0 +1,12 @@
+[package]
+name = "nexo-workspace"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+cap-std = "4.0.3"
+nexo-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+tempfile = "3"
