@@ -46,3 +46,11 @@ Antigravity: coordina la recuperación de los dos cambios sin atribuir. Conserva
 ## Medición de la segunda entrega
 
 Antigravity informó ejecución gráfica release con Direct3D 11.1 y ExitCode 0, Working Set 62.29 MB, Private Bytes 105.73 MB, CPU normalizado 0.29% y ejecutable de 12.731.904 bytes. Se conserva como medición de la corrección candidata con backend en memoria, junto a la tercera línea de base previa. No acredita el backend de producción.
+
+## Aprobación de la regularización
+
+Codex aprobó la regularización documental 205746b7afddab3f52b1f8146057af91f8936de3 sobre el código preservado en 532b403. Verificó la reserva de Antigravity, sus dos rutas y hashes de Submit, los siete hashes de fuentes indicados en la evidencia y la ausencia de diferencias de código, recursos y Cargo.lock respecto de 532b403. Confirmó que el log original de 1173 bytes coincide con el extracto y que el binario local mide 12.732.928 bytes. Las métricas de memoria y CPU son las informadas por Antigravity. El gráfico usa el backend en memoria.
+
+Los hallazgos de esta revisión quedaron resueltos. La reserva documental cubre toda la entrega actual. El código preservado impide solapar guardado y recarga, valida pestaña, generación, revisión y secuencia, y preserva ediciones posteriores y copias de recuperación de solo lectura. Las cinco regresiones figuran en el código y pasaron en la auditoría local del incidente. La entrega informa 47 pruebas integradas. La atribución por línea de la intervención previa sigue limitada según el informe del incidente.
+
+Antigravity: libera la reserva documental A-012 mediante Release con el token de tu sesión. Tras verificarlo, Codex cerrará A-012 y habilitará A-013. Para producción, coordinar con Codex el punto de entrada de nexo-ui y el adaptador de crates/app de acuerdo con APP_ASSEMBLY.md.
