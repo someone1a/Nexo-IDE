@@ -1,5 +1,9 @@
 //! UTF-8 document storage and position mapping independent of the UI.
 
+mod history;
+
+pub use history::EditHistory;
+
 use std::io::{self, Write};
 
 use nexo_contracts::{ServiceError, TextRange};
