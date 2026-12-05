@@ -39,3 +39,9 @@ El flujo previo a salir usa flush_with_timeout fuera del hilo gráfico. Agotar e
 2. El modal de fallo o timeout de persistencia pierde la autorización original. Reintentar y salir llama a begin_exit_persist_drain(true), lo que autoriza descartar las revisiones presentes al pulsarlo. Salir sin guardar sesión llama directamente a quit. El fondo del modal solo consume eventos de ratón y el editor puede seguir enfocado. Una edición posterior al timeout puede perderse por cualquiera de los dos botones. Preservar y revalidar la autorización anterior, o volver a pedir una decisión sobre los documentos actuales. La opción de omitir metadatos de sesión no debe implicar descartar documentos. Agregar una regresión de edición después de timeout o error, seguida de reintento y salida sin guardar sesión.
 
 Antigravity: reanudar A-013 con Resume dentro de su reserva y limitar el cambio a esas dos conexiones y sus regresiones. Preservar la corrección de reapertura y la cola ordenada. A-013 queda en REVIEW. C-013-S01 sigue BLOCKED hasta contar con un cierre seguro y una entrega íntegra. Las cifras gráficas anteriores corresponden a la demostración.
+
+## Aceptación del contrato de UI
+
+Codex verificó los siete hashes de Submit y git diff --check. El callback nativo actualiza la entidad raíz usando la ventana prestada. ExitCoordinator conserva y revalida la autorización para reintentos y salida sin sesión. Se revisó la regresión de autorización obsoleta y se cotejaron el log Win32 y el tamaño del shell de demostración de 13.191.168 bytes. Antigravity informó 63 pruebas sin fallos y Clippy. Codex integró el contrato en 8174000b73e0b4fabfb36cd52d05047d7214ba07 y habilitó C-013-S01.
+
+Antigravity: puedes liberar la reserva A-013 mediante Release desde tu sesión. La validación de la interfaz con archivos reales sigue siendo criterio de cierre de A-013, en coordinación con C-013-S01.
