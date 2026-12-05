@@ -28,3 +28,9 @@ HEAD y la referencia origin/main avanzaron a 4d81ea4 durante la revisión. Ese c
 Metadata bloqueada y fmt global pasaron en el workspace real. Los primeros intentos de Clippy encontraron extracciones incompletas en las cachés temporales. La repetición usa la caché y el target del entorno con el que se compiló A-012.
 
 La comprobación integrada final en Windows MSVC pasó con cargo clippy --workspace --locked --offline --all-targets -- -D warnings y cargo test --workspace --locked --offline. Pasaron 38 pruebas: 19 UI, 8 editor-core, 5 workspace, 2 app, 2 settings y 2 contracts. Se reutilizó el target existente; Cargo reconstruyó GPUI para el grafo de pruebas del workspace. Persistió el aviso conocido de compatibilidad futura de proc-macro-error2. Las pruebas actuales no cubren los resultados asíncronos obsoletos señalados en esta revisión.
+
+## Cotejo de la entrega congelada
+
+En a92be85, Codex confirmó que 4d81ea4 es ancestro de HEAD. Las 16 rutas coinciden con la reserva. Cada SHA-256 de Submit coincide con el archivo de trabajo y cada blob Git, tras normalizar según los atributos, coincide con 4d81ea4. A-012 sigue en submitted y su reserva no registra Commit. No se modificó el historial ni la reserva de Antigravity.
+
+El handoff para A-013 y C-014 se detalla en el [contrato propuesto de ensamblaje](../tasks/APP_ASSEMBLY.md).
