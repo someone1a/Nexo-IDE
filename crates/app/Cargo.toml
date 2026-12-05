@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
-desktop = ["dep:nexo-ui"]
+desktop = ["dep:nexo-ui", "dep:sha2"]
 
 [dependencies]
 nexo-contracts = { path = "../contracts" }
@@ -15,6 +15,7 @@ nexo-workspace = { path = "../workspace" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nexo-ui = { path = "../ui", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

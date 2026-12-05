@@ -3,15 +3,16 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nexo_contracts::ServiceError;
+use nexo_contracts::{ServiceError, WorkspaceId};
 use nexo_settings::{Preferences, Session, State};
 use nexo_ui::explorer::{
     OpenedWorkspaceFile, SaveFailure, SaveOutcome, WorkspaceBackend, WorkspaceEntry,
-    WorkspaceEntryKind, path_is_inside_recovery,
+    WorkspaceEntryKind, next_workspace_id, path_is_inside_recovery,
 };
 use nexo_workspace::{EntryKind, WorkspaceFiles};
 
 pub struct DesktopWorkspace {
+    id: WorkspaceId,
     files: WorkspaceFiles,
     name: String,
     state_path: PathBuf,
@@ -35,6 +36,7 @@ impl DesktopWorkspace {
             .to_string_lossy()
             .into_owned();
         Ok(Self {
+            id: next_workspace_id(),
             files,
             name,
             state_path,
@@ -74,6 +76,10 @@ impl DesktopWorkspace {
 }
 
 impl WorkspaceBackend for DesktopWorkspace {
+    fn workspace_id(&self) -> WorkspaceId {
+        self.id
+    }
+
     fn workspace_name(&self) -> &str {
         &self.name
     }
@@ -222,5 +228,133 @@ mod tests {
         assert_eq!(restored.tabs[0].text, "real text");
         assert_eq!(restored.skipped, [PathBuf::from("missing")]);
         assert!(restored.diagnostic.is_none());
+    }
+}
+
+/// Compose a production launch. Folder selection and state persistence callbacks
+/// run on the workers owned by the shell; initial restoration precedes GPUI.
+pub fn production_config(
+    initial_root: Option<&Path>,
+    state_dir: PathBuf,
+    options: nexo_ui::gpui_shell::ShellOptions,
+) -> nexo_ui::gpui_shell::ShellLaunchConfig {
+    use nexo_ui::gpui_shell::ShellLaunchConfig;
+    use std::sync::Arc;
+
+    let mut config = ShellLaunchConfig::production(options);
+    let open = Arc::new(move |root: &Path| load_workspace(root, &state_dir));
+    if let Some(root) = initial_root {
+        match open(root) {
+            Ok(initial) => {
+                config.initial_backend = Some(initial.backend);
+                config.initial_state = initial.restored;
+                config.on_persist_state = initial.on_persist_state;
+            }
+            Err(error) => config.empty_workspace_notice = Some(error),
+        }
+    }
+    config.open_workspace = Some(open);
+    config
+}
+
+fn load_workspace(
+    root: &Path,
+    state_dir: &Path,
+) -> Result<nexo_ui::gpui_shell::LoadedWorkspaceLaunch, String> {
+    use nexo_ui::gpui_shell::{LoadedWorkspaceLaunch, RestoredWorkspaceState, ShellPreferences};
+    use sha2::{Digest, Sha256};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Arc;
+
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("No se pudo abrir {}: {error}", root.display()))?;
+    // Use the full canonical Windows path, including any non-Unicode code units.
+    let mut key = Sha256::new();
+    for unit in root.as_os_str().encode_wide() {
+        key.update(unit.to_le_bytes());
+    }
+    let state_path = state_dir.join(format!("{:x}.json", key.finalize()));
+    let workspace = Arc::new(
+        DesktopWorkspace::open(&root, state_path)
+            .map_err(|error| format!("No se pudo abrir {}: {error:?}", root.display()))?,
+    );
+    let restored = workspace.restore();
+    let writer = Arc::clone(&workspace);
+    Ok(LoadedWorkspaceLaunch {
+        backend: workspace,
+        restored: RestoredWorkspaceState {
+            preferences: ShellPreferences {
+                theme: restored.preferences.theme,
+            },
+            tabs: restored.tabs,
+            active_tab: restored.active_tab,
+            skipped: restored.skipped,
+            diagnostic: restored.diagnostic.map(|error| error.to_string()),
+        },
+        on_persist_state: Some(Arc::new(move |snapshot| {
+            if snapshot.workspace_id != writer.workspace_id() {
+                return Err("La sesión no corresponde al workspace activo.".into());
+            }
+            writer
+                .persist(
+                    Preferences {
+                        theme: snapshot.preferences.theme,
+                    },
+                    Session {
+                        tabs: snapshot.session.tabs,
+                        active_tab: snapshot.session.active_tab,
+                    },
+                )
+                .map_err(|error| error.to_string())
+        })),
+    })
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use nexo_ui::gpui_shell::{
+        ShellOptions, ShellPersistedState, ShellPreferences, ShellSessionSnapshot,
+    };
+
+    #[test]
+    fn production_launch_is_empty_and_reopening_restores_real_files_with_new_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("real.txt"), "disco").unwrap();
+        let config = production_config(None, config_dir.path().into(), ShellOptions::default());
+        assert!(config.initial_backend.is_none());
+        let open = config.open_workspace.unwrap();
+        let first = open(root.path()).unwrap();
+        let initial_id = first.backend.workspace_id();
+        assert_ne!(initial_id, WorkspaceId(0));
+        let persist = first.on_persist_state.unwrap();
+        let mut snapshot = ShellPersistedState {
+            workspace_id: WorkspaceId(0),
+            preferences: ShellPreferences {
+                theme: Some("nexo-daylight".into()),
+            },
+            session: ShellSessionSnapshot {
+                tabs: vec!["real.txt".into()],
+                active_tab: Some(0),
+            },
+        };
+        assert!(persist(snapshot.clone()).is_err());
+        snapshot.workspace_id = initial_id;
+        persist(snapshot).unwrap();
+
+        let config = production_config(
+            Some(root.path()),
+            config_dir.path().into(),
+            ShellOptions::default(),
+        );
+        assert_ne!(config.initial_backend.unwrap().workspace_id(), initial_id);
+        assert_eq!(config.initial_state.tabs[0].text, "disco");
+        assert_eq!(config.initial_state.active_tab, Some(0));
+        assert_eq!(
+            config.initial_state.preferences.theme.as_deref(),
+            Some("nexo-daylight")
+        );
     }
 }

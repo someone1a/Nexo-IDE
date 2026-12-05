@@ -3342,6 +3342,7 @@ dependencies = [
  "nexo-settings",
  "nexo-ui",
  "nexo-workspace",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
