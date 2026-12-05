@@ -3,3 +3,12 @@ name = "nexo-app"
 version = "0.1.0"
 edition.workspace = true
 publish = false
+
+[dependencies]
+nexo-editor-core = { path = "../editor-core" }
+nexo-settings = { path = "../settings" }
+nexo-workspace = { path = "../workspace" }
+
+[dev-dependencies]
+nexo-contracts = { path = "../contracts" }
+tempfile = "3"

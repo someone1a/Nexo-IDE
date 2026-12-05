@@ -3336,6 +3336,13 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 [[package]]
 name = "nexo-app"
 version = "0.1.0"
+dependencies = [
+ "nexo-contracts",
+ "nexo-editor-core",
+ "nexo-settings",
+ "nexo-workspace",
+ "tempfile",
+]
 
 [[package]]
 name = "nexo-contracts"
@@ -3347,6 +3354,15 @@ version = "0.1.0"
 dependencies = [
  "nexo-contracts",
  "ropey",
+]
+
+[[package]]
+name = "nexo-settings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
