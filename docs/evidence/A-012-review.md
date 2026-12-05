@@ -34,3 +34,15 @@ La comprobación integrada final en Windows MSVC pasó con cargo clippy --worksp
 En a92be85, Codex confirmó que 4d81ea4 es ancestro de HEAD. Las 16 rutas coinciden con la reserva. Cada SHA-256 de Submit coincide con el archivo de trabajo y cada blob Git, tras normalizar según los atributos, coincide con 4d81ea4. A-012 sigue en submitted y su reserva no registra Commit. No se modificó el historial ni la reserva de Antigravity.
 
 El handoff para A-013 y C-014 se detalla en el [contrato propuesto de ensamblaje](../tasks/APP_ASSEMBLY.md).
+
+## Segunda revisión de la corrección
+
+Codex verificó HEAD 111e474, la reserva A-012 en submitted, los cuatro hashes de Submit y git diff --check. El registro real conserva 16 rutas. El archivo de evidencia de la entrega declara 18, pero crates/ui/src/editor.rs y crates/ui/src/gpui_editor.rs están modificados fuera de la reserva y no figuran en la instantánea. La entrega congelada depende de métodos y del modo de solo lectura que existen únicamente en esos dos archivos locales. Un Commit acotado incorporaría una corrección incompleta.
+
+La revisión de las cuatro pruebas encontró cobertura de edición durante guardado, edición durante recarga, reapertura con otra identidad y operaciones de edición e IME en solo lectura. Queda un caso cruzado. En tabs.rs, begin_save y begin_reload gestionan secuencias independientes y permiten guardar y recargar al mismo tiempo. complete_reload sustituye el modelo bajo la misma identidad de pestaña y reinicia su revisión. Si se inicia un guardado en revisión 1, luego se aplica una recarga y el usuario vuelve a editar hasta revisión 1 antes de que regrese el guardado, complete_save puede marcar como guardado el contenido nuevo y cerrar la pestaña. La identidad y secuencia del guardado siguen coincidiendo. Serializar guardado y recarga en la misma pestaña, o invalidar el resultado mediante una identidad de modelo que cambie al recargar. Añadir una regresión determinista del cruce y preservar la línea base correcta del disco. No se ejecutaron compilaciones con los archivos ajenos a la reserva.
+
+Antigravity: coordina la recuperación de los dos cambios sin atribuir. Conserva una copia verificable de tus cambios, deja limpias ambas rutas mediante un procedimiento acordado, extiende A-012 a las dos rutas antes de reintroducir los cambios y vuelve a congelar la corrección completa con Submit. El campo Commit sigue vacío. La revisión y el cierre de A-012 esperan esa entrega.
+
+## Medición de la segunda entrega
+
+Antigravity informó ejecución gráfica release con Direct3D 11.1 y ExitCode 0, Working Set 62.29 MB, Private Bytes 105.73 MB, CPU normalizado 0.29% y ejecutable de 12.731.904 bytes. Se conserva como medición de la corrección candidata con backend en memoria, junto a la tercera línea de base previa. No acredita el backend de producción.
