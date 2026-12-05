@@ -1,0 +1,875 @@
+//! Virtualized native GPUI multi-line editor view (`A-011`).
+
+use std::ops::Range;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    fill, point, prelude::*, px, size,
+};
+
+use crate::editor::EditorModel;
+use crate::theme::Theme;
+
+actions!(
+    nexo_editor,
+    [
+        Backspace,
+        Delete,
+        Enter,
+        InsertTab,
+        Left,
+        Right,
+        Up,
+        Down,
+        Home,
+        End,
+        PageUp,
+        PageDown,
+        DocStart,
+        DocEnd,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectHome,
+        SelectEnd,
+        SelectPageUp,
+        SelectPageDown,
+        SelectDocStart,
+        SelectDocEnd,
+        SelectAll,
+        Copy,
+        Cut,
+        Paste,
+        Undo,
+        Redo,
+    ]
+);
+
+pub fn bind_editor_keys(cx: &mut App) {
+    let ctx = Some("NexoEditor");
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, ctx),
+        KeyBinding::new("delete", Delete, ctx),
+        KeyBinding::new("enter", Enter, ctx),
+        KeyBinding::new("tab", InsertTab, ctx),
+        KeyBinding::new("left", Left, ctx),
+        KeyBinding::new("right", Right, ctx),
+        KeyBinding::new("up", Up, ctx),
+        KeyBinding::new("down", Down, ctx),
+        KeyBinding::new("home", Home, ctx),
+        KeyBinding::new("end", End, ctx),
+        KeyBinding::new("pageup", PageUp, ctx),
+        KeyBinding::new("pagedown", PageDown, ctx),
+        KeyBinding::new("ctrl-home", DocStart, ctx),
+        KeyBinding::new("ctrl-end", DocEnd, ctx),
+        KeyBinding::new("shift-left", SelectLeft, ctx),
+        KeyBinding::new("shift-right", SelectRight, ctx),
+        KeyBinding::new("shift-up", SelectUp, ctx),
+        KeyBinding::new("shift-down", SelectDown, ctx),
+        KeyBinding::new("shift-home", SelectHome, ctx),
+        KeyBinding::new("shift-end", SelectEnd, ctx),
+        KeyBinding::new("shift-pageup", SelectPageUp, ctx),
+        KeyBinding::new("shift-pagedown", SelectPageDown, ctx),
+        KeyBinding::new("ctrl-shift-home", SelectDocStart, ctx),
+        KeyBinding::new("ctrl-shift-end", SelectDocEnd, ctx),
+        KeyBinding::new("ctrl-a", SelectAll, ctx),
+        KeyBinding::new("ctrl-c", Copy, ctx),
+        KeyBinding::new("ctrl-x", Cut, ctx),
+        KeyBinding::new("ctrl-v", Paste, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        KeyBinding::new("ctrl-y", Redo, ctx),
+    ]);
+}
+
+#[derive(Clone)]
+struct ShapedVisibleLine {
+    gutter: ShapedLine,
+    content: ShapedLine,
+}
+
+#[derive(Clone)]
+struct LayoutSnapshot {
+    visible_start: usize,
+    line_height: f32,
+    bounds: Bounds<Pixels>,
+    text_left: Pixels,
+    lines: Vec<ShapedLine>,
+}
+
+pub struct EditorView {
+    pub model: EditorModel,
+    pub theme: Theme,
+    pub focus_handle: FocusHandle,
+    is_selecting: bool,
+    last_snapshot: Option<LayoutSnapshot>,
+}
+
+impl EditorView {
+    pub fn new(initial_text: &str, theme: Theme, focus_handle: FocusHandle) -> Self {
+        Self {
+            model: EditorModel::from_text(initial_text),
+            theme,
+            focus_handle,
+            is_selecting: false,
+            last_snapshot: None,
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn viewport_lines(&self) -> usize {
+        self.last_snapshot
+            .as_ref()
+            .map(|s| ((f32::from(s.bounds.size.height) / s.line_height).floor() as usize).max(1))
+            .unwrap_or(20)
+    }
+
+    fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
+        let rows = self.viewport_lines();
+        self.model.ensure_cursor_visible(rows);
+        cx.notify();
+    }
+
+    fn after_edit(&mut self, cx: &mut Context<Self>) {
+        let rows = self.viewport_lines();
+        self.model.ensure_cursor_visible(rows);
+        cx.notify();
+    }
+
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.backspace().is_ok() {
+            self.after_edit(cx);
+        }
+    }
+
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.delete().is_ok() {
+            self.after_edit(cx);
+        }
+    }
+
+    fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.insert_newline().is_ok() {
+            self.after_edit(cx);
+        }
+    }
+
+    fn insert_tab(&mut self, _: &InsertTab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.insert_tab().is_ok() {
+            self.after_edit(cx);
+        }
+    }
+
+    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_left(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_right(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_up(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_down(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_home(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_end(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.viewport_lines();
+        self.model.page_up(rows, false);
+        self.after_cursor_move(cx);
+    }
+
+    fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.viewport_lines();
+        self.model.page_down(rows, false);
+        self.after_cursor_move(cx);
+    }
+
+    fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_doc_start(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_doc_end(false);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_left(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_right(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_up(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_down(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_home(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_end(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.viewport_lines();
+        self.model.page_up(rows, true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.viewport_lines();
+        self.model.page_down(rows, true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_doc_start(&mut self, _: &SelectDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_doc_start(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_doc_end(&mut self, _: &SelectDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.move_doc_end(true);
+        self.after_cursor_move(cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.select_all();
+        cx.notify();
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.model.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.model.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+            if self.model.insert_text("").is_ok() {
+                self.after_edit(cx);
+            }
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && self.model.insert_text(&text).is_ok()
+        {
+            self.after_edit(cx);
+        }
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.undo().unwrap_or(false) {
+            self.after_edit(cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.redo().unwrap_or(false) {
+            self.after_edit(cx);
+        }
+    }
+
+    fn byte_for_point(&self, pt: Point<Pixels>) -> usize {
+        let Some(snap) = self.last_snapshot.as_ref() else {
+            return self.model.cursor_byte();
+        };
+        if snap.lines.is_empty() {
+            return 0;
+        }
+        let rel_y = (f32::from(pt.y - snap.bounds.top())).max(0.0);
+        let row_in_view = (rel_y / snap.line_height).floor() as usize;
+        let clamped_row = row_in_view.min(snap.lines.len() - 1);
+        let line_idx = (snap.visible_start + clamped_row).min(self.model.line_count() - 1);
+        let line_start = self.model.line_span(line_idx).content.start;
+        let rel_x = (pt.x - snap.text_left + px(self.model.scroll_x)).max(px(0.0));
+        let rel_byte = snap.lines[clamped_row].closest_index_for_x(rel_x);
+        line_start + rel_byte
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.is_selecting = true;
+        let byte = self.byte_for_point(ev.position);
+        self.model.set_cursor_byte(byte, ev.modifiers.shift);
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_selecting {
+            let byte = self.byte_for_point(ev.position);
+            self.model.set_cursor_byte(byte, true);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    fn on_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let line_h = self
+            .last_snapshot
+            .as_ref()
+            .map(|s| s.line_height)
+            .unwrap_or(20.0);
+        let delta = ev.delta.pixel_delta(px(line_h));
+        let dy = f32::from(delta.y);
+        let dx = f32::from(delta.x);
+        if dy.abs() > 0.01 {
+            let step = (-dy / line_h).round() as isize;
+            let step = if step == 0 {
+                if dy < 0.0 { 1 } else { -1 }
+            } else {
+                step
+            };
+            self.model.scroll_by_lines(step);
+        }
+        if dx.abs() > 0.01 {
+            self.model.scroll_x_by(-dx);
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for EditorView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let (actual, text) = self.model.text_for_utf16_range(range_utf16);
+        actual_range.replace(actual);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let range = self.model.range_to_utf16(&self.model.selection_range());
+        Some(UTF16Selection {
+            range,
+            reversed: self.model.selection_reversed(),
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.model
+            .marked_range()
+            .map(|r| self.model.range_to_utf16(&r))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.model.unmark_text();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.replace_text_utf16(range_utf16, new_text).is_ok() {
+            log::info!(
+                target: "nexo_editor",
+                "edit rev={} dirty={} lines={} len={}",
+                self.model.revision().0,
+                self.model.is_dirty(),
+                self.model.line_count(),
+                self.model.len_bytes()
+            );
+            self.after_edit(cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .model
+            .replace_and_mark_text_utf16(range_utf16, new_text, new_selected_range_utf16)
+            .is_ok()
+        {
+            self.after_edit(cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let snap = self.last_snapshot.as_ref()?;
+        let byte_range = self.model.range_from_utf16(&range_utf16);
+        let start_pos = self.model.cursor_position();
+        let line_idx = start_pos.line;
+        if line_idx < snap.visible_start {
+            return None;
+        }
+        let rel_row = line_idx - snap.visible_start;
+        let shaped = snap.lines.get(rel_row)?;
+        let span = self.model.line_span(line_idx);
+        let start_in_line = byte_range
+            .start
+            .saturating_sub(span.content.start)
+            .min(span.content.len());
+        let end_in_line = byte_range
+            .end
+            .saturating_sub(span.content.start)
+            .min(span.content.len());
+        let top = bounds.top() + px(rel_row as f32 * snap.line_height);
+        let bottom = top + px(snap.line_height);
+        Some(Bounds::from_corners(
+            point(
+                snap.text_left - px(self.model.scroll_x) + shaped.x_for_index(start_in_line),
+                top,
+            ),
+            point(
+                snap.text_left - px(self.model.scroll_x) + shaped.x_for_index(end_in_line),
+                bottom,
+            ),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        pt: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let byte = self.byte_for_point(pt);
+        Some(self.model.utf16_offset_from_utf8(byte))
+    }
+}
+
+struct EditorCanvas {
+    editor: Entity<EditorView>,
+}
+
+struct EditorPrepaint {
+    visible_start: usize,
+    line_height: f32,
+    text_left: Pixels,
+    lines: Vec<ShapedVisibleLine>,
+    quads: Vec<PaintQuad>,
+}
+
+impl IntoElement for EditorCanvas {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for EditorCanvas {
+    type RequestLayoutState = ();
+    type PrepaintState = EditorPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = gpui::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view = self.editor.read(cx);
+        let t = &view.theme.tokens;
+        let line_height = 20.0_f32;
+        let font_size = px(14.0);
+        let total_lines = view.model.line_count();
+        let digits = total_lines.max(1).ilog10() as usize + 1;
+        let gutter_width = ((digits.max(2) as f32) * 9.0 + 28.0).max(52.0);
+        let text_left = bounds.left() + px(gutter_width + 12.0);
+        let visible = view
+            .model
+            .visible_line_range(f32::from(bounds.size.height), line_height);
+
+        let selection = view.model.selection_range();
+        let marked = view.model.marked_range();
+        let cursor_pos = view.model.cursor_position();
+        let focused = view.focus_handle.is_focused(window);
+        let mut font = window.text_style().font();
+        font.family = SharedString::from("Consolas");
+
+        let mut shaped_lines = Vec::with_capacity(visible.len());
+        let mut quads = Vec::new();
+
+        // Gutter background & divider
+        quads.push(fill(
+            Bounds::new(bounds.origin, size(px(gutter_width), bounds.size.height)),
+            t.bg_surface.to_gpui(),
+        ));
+        quads.push(fill(
+            Bounds::new(
+                point(bounds.left() + px(gutter_width), bounds.top()),
+                size(px(1.0), bounds.size.height),
+            ),
+            t.border_subtle.to_gpui(),
+        ));
+
+        for (row, line_idx) in visible.clone().enumerate() {
+            let y = bounds.top() + px(row as f32 * line_height);
+            let span = view.model.line_span(line_idx);
+            let line_text = view.model.line_str(line_idx);
+
+            if line_idx == cursor_pos.line {
+                quads.push(fill(
+                    Bounds::new(
+                        point(bounds.left() + px(gutter_width + 1.0), y),
+                        size(
+                            (bounds.size.width - px(gutter_width + 1.0)).max(px(0.0)),
+                            px(line_height),
+                        ),
+                    ),
+                    t.bg_subtle.to_gpui(),
+                ));
+            }
+
+            let num_label = SharedString::from(format!("{:>width$}", line_idx + 1, width = digits));
+            let gutter_run = TextRun {
+                len: num_label.len(),
+                font: font.clone(),
+                color: if line_idx == cursor_pos.line {
+                    t.fg_primary.to_gpui().into()
+                } else {
+                    t.fg_muted.to_gpui().into()
+                },
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let gutter_shaped =
+                window
+                    .text_system()
+                    .shape_line(num_label, px(12.0), &[gutter_run], None);
+
+            let display = SharedString::from(line_text.to_string());
+            let content_runs = build_line_runs(
+                span.content.clone(),
+                marked.as_ref(),
+                font.clone(),
+                t.fg_primary.to_gpui().into(),
+            );
+            let content_shaped =
+                window
+                    .text_system()
+                    .shape_line(display, font_size, &content_runs, None);
+
+            // Multi-line selection highlight on this visible row
+            if !selection.is_empty()
+                && selection.start < span.full_end.max(span.content.end + 1)
+                && selection.end > span.content.start
+            {
+                let sel_start = selection
+                    .start
+                    .saturating_sub(span.content.start)
+                    .min(line_text.len());
+                let sel_end = selection
+                    .end
+                    .saturating_sub(span.content.start)
+                    .min(line_text.len());
+                let x0 =
+                    text_left - px(view.model.scroll_x) + content_shaped.x_for_index(sel_start);
+                let mut x1 =
+                    text_left - px(view.model.scroll_x) + content_shaped.x_for_index(sel_end);
+                if selection.end > span.content.end {
+                    x1 += px(8.0);
+                }
+                if x1 > x0 {
+                    quads.push(fill(
+                        Bounds::from_corners(point(x0, y), point(x1, y + px(line_height))),
+                        t.bg_selection.to_gpui(),
+                    ));
+                }
+            }
+
+            if focused && line_idx == cursor_pos.line {
+                let caret_x = text_left - px(view.model.scroll_x)
+                    + content_shaped.x_for_index(cursor_pos.byte_column.min(line_text.len()));
+                quads.push(fill(
+                    Bounds::new(
+                        point(caret_x, y + px(1.0)),
+                        size(px(2.0), px(line_height - 2.0)),
+                    ),
+                    t.accent_primary.to_gpui(),
+                ));
+            }
+
+            shaped_lines.push(ShapedVisibleLine {
+                gutter: gutter_shaped,
+                content: content_shaped,
+            });
+        }
+
+        // Scrollbar track & thumb on right edge
+        if total_lines > visible.len() {
+            let track_x = bounds.right() - px(8.0);
+            let h = f32::from(bounds.size.height).max(1.0);
+            let thumb_h = ((visible.len() as f32 / total_lines as f32) * h).clamp(24.0, h);
+            let max_top = total_lines.saturating_sub(1).max(1) as f32;
+            let thumb_y =
+                bounds.top() + px((view.model.scroll_top_line as f32 / max_top) * (h - thumb_h));
+            quads.push(fill(
+                Bounds::new(point(track_x, thumb_y), size(px(6.0), px(thumb_h))),
+                t.border_strong.to_gpui(),
+            ));
+        }
+
+        EditorPrepaint {
+            visible_start: visible.start,
+            line_height,
+            text_left,
+            lines: shaped_lines,
+            quads,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.editor.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.editor.clone()),
+            cx,
+        );
+
+        for quad in prepaint.quads.drain(..) {
+            window.paint_quad(quad);
+        }
+
+        let scroll_x = px(self.editor.read(cx).model.scroll_x);
+        let mut shaped_contents = Vec::with_capacity(prepaint.lines.len());
+        for (row, line) in prepaint.lines.iter().enumerate() {
+            let y = bounds.top() + px(row as f32 * prepaint.line_height);
+            let gutter_origin = point(bounds.left() + px(12.0), y);
+            let _ = line
+                .gutter
+                .paint(gutter_origin, px(prepaint.line_height), window, cx);
+            let text_origin = point(prepaint.text_left - scroll_x, y);
+            let _ = line
+                .content
+                .paint(text_origin, px(prepaint.line_height), window, cx);
+            shaped_contents.push(line.content.clone());
+        }
+
+        self.editor.update(cx, |view, _| {
+            view.last_snapshot = Some(LayoutSnapshot {
+                visible_start: prepaint.visible_start,
+                line_height: prepaint.line_height,
+                bounds,
+                text_left: prepaint.text_left,
+                lines: shaped_contents,
+            });
+        });
+    }
+}
+
+fn build_line_runs(
+    line_span: Range<usize>,
+    marked: Option<&Range<usize>>,
+    font: gpui::Font,
+    color: gpui::Hsla,
+) -> Vec<TextRun> {
+    let line_len = line_span.len();
+    if line_len == 0 {
+        return Vec::new();
+    }
+    let Some(m) = marked else {
+        return vec![TextRun {
+            len: line_len,
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    };
+    if m.end <= line_span.start || m.start >= line_span.end {
+        return vec![TextRun {
+            len: line_len,
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+    let m_start = m.start.saturating_sub(line_span.start).min(line_len);
+    let m_end = m.end.saturating_sub(line_span.start).min(line_len);
+    vec![
+        TextRun {
+            len: m_start,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        },
+        TextRun {
+            len: m_end - m_start,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: Some(UnderlineStyle {
+                color: Some(color),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            strikethrough: None,
+        },
+        TextRun {
+            len: line_len - m_end,
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        },
+    ]
+    .into_iter()
+    .filter(|r| r.len > 0)
+    .collect()
+}
+
+impl Render for EditorView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("nexo-editor-view")
+            .key_context("NexoEditor")
+            .track_focus(&self.focus_handle)
+            .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::enter))
+            .on_action(cx.listener(Self::insert_tab))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::doc_start))
+            .on_action(cx.listener(Self::doc_end))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::select_page_up))
+            .on_action(cx.listener(Self::select_page_down))
+            .on_action(cx.listener(Self::select_doc_start))
+            .on_action(cx.listener(Self::select_doc_end))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .size_full()
+            .overflow_hidden()
+            .bg(self.theme.tokens.bg_canvas.to_gpui())
+            .child(EditorCanvas {
+                editor: cx.entity(),
+            })
+    }
+}

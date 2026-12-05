@@ -7,17 +7,43 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Div, FocusHandle, Focusable, KeyBinding,
+    AnyElement, App, Application, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful, Window,
     WindowBounds, WindowOptions, actions, div, prelude::*, px, size, svg,
 };
 
 use crate::assets::NexoAssets;
+use crate::gpui_editor::{EditorView, bind_editor_keys};
 use crate::shell::{
     ACTIVITY_RAIL_WIDTH, BottomTab, FocusZone, MIN_EDITOR_WIDTH, SPLITTER_HIT_PX,
     STATUS_BAR_HEIGHT, ShellState, SidebarView, SplitterTarget, TITLE_BAR_HEIGHT,
 };
 use crate::theme::Theme;
+
+fn initial_editor_text() -> String {
+    let mut text = String::from(
+        "// Nexo IDE — Editor nativo GPUI + Ropey (A-011)\n\
+         // Sin Electron, Chromium ni WebView.\n\
+         // Soporta UTF-8 completo (áéíóú ñ 🚀), IME, selección y virtualización.\n\n\
+         pub fn bienvenida() -> &'static str {\n\
+         \t\"Edición nativa fluida en Rust + GPUI\"\n\
+         }\n\n\
+         // Atajos principales del shell y del editor:\n\
+         // - F6 / Shift+F6 : Recorrer zonas visibles del shell\n\
+         // - Ctrl+B        : Mostrar / ocultar panel lateral izquierdo\n\
+         // - Ctrl+J        : Mostrar / ocultar panel inferior\n\
+         // - Ctrl+Alt+B    : Mostrar / ocultar panel derecho (IA)\n\
+         // - Ctrl+Shift+T  : Alternar tema (Obsidian / Daylight / High Contrast)\n\
+         // - Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z : Deshacer / Rehacer\n\
+         // - Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A : Portapapeles y selección\n\n",
+    );
+    for idx in 18..=72 {
+        text.push_str(&format!(
+            "let linea_{idx:02}: &str = \"Línea virtualizada #{idx:02} — Unicode OK (ñ, á, 🚀)\";\n"
+        ));
+    }
+    text
+}
 
 actions!(
     nexo_shell,
@@ -156,6 +182,7 @@ pub struct NexoShellView {
     state: ShellState,
     theme: Theme,
     handles: ZoneFocusHandles,
+    editor: Entity<EditorView>,
     dragging: Option<DragSplitter>,
     resize_events: usize,
 }
@@ -167,11 +194,17 @@ impl NexoShellView {
         state.apply_viewport(f32::from(vp.width), f32::from(vp.height));
         let theme = Theme::builtin(state.theme_id);
         let handles = ZoneFocusHandles::new(cx);
+        let editor_focus = handles.editor.clone();
+        let editor_theme = theme.clone();
+        let sample = initial_editor_text();
+        let editor = cx.new(|_| EditorView::new(&sample, editor_theme, editor_focus));
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
         window.focus(&handles.editor);
         Self {
             state,
             theme,
             handles,
+            editor,
             dragging: None,
             resize_events: 0,
         }
@@ -258,6 +291,9 @@ impl NexoShellView {
     fn cycle_theme(&mut self, cx: &mut Context<Self>) {
         self.state.theme_id = self.state.theme_id.next();
         self.theme = Theme::builtin(self.state.theme_id);
+        let next_theme = self.theme.clone();
+        self.editor
+            .update(cx, |ed, cx| ed.set_theme(next_theme, cx));
         log::info!(target: "nexo_shell", "theme_changed id={}", self.theme.id);
         cx.notify();
     }
@@ -632,22 +668,15 @@ impl NexoShellView {
 
     fn render_editor_area(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme.tokens;
-        let shortcuts = [
-            ("F6 / Shift+F6", "Recorrer zonas visibles del shell"),
-            ("Ctrl+B", "Mostrar / ocultar panel lateral izquierdo"),
-            ("Ctrl+J", "Mostrar / ocultar panel inferior"),
-            ("Ctrl+Alt+B", "Mostrar / ocultar panel derecho (IA)"),
-            (
-                "Ctrl+Shift+T",
-                "Alternar tema (Obsidian / Daylight / High Contrast)",
-            ),
-        ];
+        let ed = self.editor.read(cx);
+        let dirty = ed.model.is_dirty();
+        let rev = ed.model.revision().0;
+        let line_count = ed.model.line_count();
 
         self.zone_frame(
             FocusZone::EditorArea,
             div()
                 .id("editor-area")
-                .track_focus(&self.handles.editor)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, w, cx| {
@@ -678,14 +707,24 @@ impl NexoShellView {
                         .h_full()
                         .px(px(14.))
                         .flex()
+                        .flex_row()
                         .items_center()
+                        .gap(px(6.))
                         .bg(t.bg_surface.to_gpui())
                         .border_t_2()
                         .border_r_1()
                         .border_color(t.accent_primary.to_gpui())
                         .text_size(px(12.))
                         .text_color(t.fg_primary.to_gpui())
-                        .child("Inicio — Nexo IDE"),
+                        .child("welcome.rs")
+                        .when(dirty, |tab| {
+                            tab.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(t.status_warning.to_gpui())
+                                    .child("●"),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -698,57 +737,16 @@ impl NexoShellView {
                 .border_color(t.border_subtle.to_gpui())
                 .text_size(px(11.))
                 .text_color(t.fg_muted.to_gpui())
-                .child("Shell nativo (A-010) › Área central virtualizable (A-011)"),
+                .child(format!(
+                    "src › welcome.rs · Ropey rev {rev} · {line_count} líneas"
+                )),
         )
         .child(
             div()
                 .flex_1()
-                .p(px(24.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    svg()
-                        .path("icons/nexo-mark.svg")
-                        .size(px(36.))
-                        .text_color(t.accent_primary.to_gpui()),
-                )
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .text_color(t.fg_primary.to_gpui())
-                        .child("Nexo IDE — Shell nativo en Rust + GPUI"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.fg_secondary.to_gpui())
-                        .child("Sin Electron, Chromium ni WebView. Listo para el editor en A-011."),
-                )
-                .child(
-                    div()
-                        .w(px(460.))
-                        .max_w_full()
-                        .p(px(12.))
-                        .rounded(px(6.))
-                        .bg(t.bg_surface.to_gpui())
-                        .border_1()
-                        .border_color(t.border_subtle.to_gpui())
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .children(shortcuts.into_iter().map(|(keys, desc)| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .text_size(px(12.))
-                                .child(div().text_color(t.accent_primary.to_gpui()).child(keys))
-                                .child(div().text_color(t.fg_secondary.to_gpui()).child(desc))
-                        })),
-                ),
+                .min_h(px(0.))
+                .w_full()
+                .child(self.editor.clone()),
         )
         .into_any_element()
     }
@@ -977,6 +975,14 @@ impl NexoShellView {
         let t = &self.theme.tokens;
         let scale = window.scale_factor();
         let zone_focused = self.state.focus_zone == FocusZone::StatusBar;
+        let ed = self.editor.read(cx);
+        let (ln, col) = ed.model.cursor_display_coords();
+        let eol = ed.model.line_ending().label();
+        let dirty_label = if ed.model.is_dirty() {
+            "Modificado"
+        } else {
+            "Guardado"
+        };
 
         div()
             .id("status-bar")
@@ -1029,9 +1035,10 @@ impl NexoShellView {
                     .flex_row()
                     .items_center()
                     .gap(px(12.))
-                    .child("Ln 1, Col 1")
-                    .child("LF")
+                    .child(format!("Ln {ln}, Col {col}"))
+                    .child(eol)
                     .child("UTF-8")
+                    .child(dirty_label)
                     .child(format!("DPI {:.0}%", scale * 100.0))
                     .child(SharedString::from(self.theme.name.clone())),
             )
@@ -1183,6 +1190,7 @@ pub fn run_shell(options: ShellOptions) {
                 KeyBinding::new("ctrl-shift-t", CycleTheme, None),
                 KeyBinding::new("ctrl-q", Quit, None),
             ]);
+            bind_editor_keys(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
@@ -1237,6 +1245,31 @@ pub fn run_shell(options: ShellOptions) {
                     root.state.resize_splitter(SplitterTarget::PrimarySidebar, 300.0);
                     root.state.resize_splitter(SplitterTarget::BottomPanel, 250.0);
                     root.state.resize_splitter(SplitterTarget::SecondarySidebar, 360.0);
+                    root.state.focus_zone = FocusZone::EditorArea;
+                    root.focus_active_zone(window);
+                    root.editor.update(cx, |ed, cx| {
+                        let _ = ed.model.replace_text_utf16(None, "// 🚀 ñ áéíóú ");
+                        let _ = ed.model.replace_and_mark_text_utf16(None, "nihongo", None);
+                        let _ = ed.model.replace_text_utf16(None, "日本語");
+                        ed.model.move_left(true);
+                        let _ = ed.model.undo();
+                        let _ = ed.model.redo();
+                        ed.model.scroll_by_lines(5);
+                        let vis = ed.model.visible_line_range(300.0, 20.0);
+                        let (ln, col) = ed.model.cursor_display_coords();
+                        log::info!(
+                            target: "nexo_shell",
+                            "auto_verify_editor rev={} dirty={} ln={} col={} visible={}..{} scroll_top={}",
+                            ed.model.revision().0,
+                            ed.model.is_dirty(),
+                            ln,
+                            col,
+                            vis.start,
+                            vis.end,
+                            ed.model.scroll_top_line
+                        );
+                        cx.notify();
+                    });
                     log::info!(
                         target: "nexo_shell",
                         "auto_verify_exercise focus={:?} theme={} primary={:.0} bottom={:.0} secondary={:.0}",

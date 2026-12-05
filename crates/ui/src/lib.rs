@@ -4,9 +4,13 @@
 //! - `theme`: semantic design tokens (`Nexo Obsidian`, `Nexo Daylight`, `Nexo High Contrast`).
 //! - `assets`: original embedded SVG iconography via `gpui::AssetSource`.
 //! - `shell`: pure layout, resize constraints, responsive collapse, and `FocusZone` state machine.
+//! - `editor`: pure editor view-model backed by `nexo-editor-core` (`DocumentBuffer`, `EditHistory`).
+//! - `gpui_editor`: virtualized GPUI multi-line editor view with selection, IME, and scroll.
 //! - `gpui_shell`: native GPUI window and shell renderer.
 
 pub mod assets;
+pub mod editor;
+pub mod gpui_editor;
 pub mod gpui_shell;
 pub mod shell;
 pub mod theme;

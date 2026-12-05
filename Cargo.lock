@@ -3355,6 +3355,8 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "log",
+ "nexo-contracts",
+ "nexo-editor-core",
  "unicode-segmentation",
 ]
 

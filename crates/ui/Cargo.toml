@@ -11,4 +11,6 @@ path = "src/gpui_spike.rs"
 [dependencies]
 gpui = "=0.2.2"
 log = "0.4"
+nexo-contracts = { path = "../contracts" }
+nexo-editor-core = { path = "../editor-core" }
 unicode-segmentation = "1.12"
