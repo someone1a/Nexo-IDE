@@ -5,16 +5,22 @@
 //! thread, detect external modifications, expose `.nexo-save-*` recovery paths, and never
 //! delete recoverable `.nexo-save-*` snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nexo_contracts::ServiceError;
+use nexo_contracts::{ServiceError, WorkspaceId};
 
 pub const RECOVERY_DIR_PREFIX: &str = ".nexo-save-";
 static NEXT_RECOVERY_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a unique monotonic workspace identity for an opened workspace backend.
+pub fn next_workspace_id() -> WorkspaceId {
+    WorkspaceId(NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed))
+}
 
 pub fn is_recovery_dir_name(name: &str) -> bool {
     name.starts_with(RECOVERY_DIR_PREFIX)
@@ -66,6 +72,12 @@ pub struct SaveFailure {
 
 /// Core workspace storage boundary matching `nexo_workspace::WorkspaceFiles`.
 pub trait WorkspaceBackend: Send + Sync {
+    /// Returns a unique identity for this opened workspace instance so async UI
+    /// operations discard stale responses after switching folders.
+    fn workspace_id(&self) -> WorkspaceId {
+        WorkspaceId(0)
+    }
+
     fn workspace_name(&self) -> &str;
     fn entries(&self, relative: &Path) -> Result<Vec<WorkspaceEntry>, ServiceError>;
     fn read(&self, relative: &Path) -> Result<OpenedWorkspaceFile, ServiceError>;
@@ -129,6 +141,10 @@ impl ExplorerState {
 
     pub fn has_loaded_dir(&self, dir: &Path) -> bool {
         self.nodes_by_dir.contains_key(dir)
+    }
+
+    pub fn loaded_dirs(&self) -> Vec<PathBuf> {
+        self.nodes_by_dir.keys().cloned().collect()
     }
 
     /// Applies one directory listing fetched on a worker thread, separating `.nexo-save-*`
@@ -294,6 +310,54 @@ pub fn fetch_directory_snapshot(
     Ok((entries, recoveries))
 }
 
+/// Traverses regular workspace files off the UI thread for Quick Open indexing.
+/// Skips `.nexo-save-*` recovery directories, `.git`, and symlinks, with bounded limits.
+pub fn collect_workspace_file_paths(
+    backend: &dyn WorkspaceBackend,
+    max_files: usize,
+) -> Vec<PathBuf> {
+    const MAX_DIRS_VISITED: usize = 512;
+    let mut files = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(PathBuf::new());
+    let mut dirs_visited = 0usize;
+
+    while let Some(dir) = queue.pop_front() {
+        if dirs_visited >= MAX_DIRS_VISITED || files.len() >= max_files {
+            break;
+        }
+        dirs_visited += 1;
+
+        let Ok(entries) = backend.entries(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let rel = if dir.as_os_str().is_empty() {
+                PathBuf::from(&entry.name)
+            } else {
+                dir.join(&entry.name)
+            };
+            match entry.kind {
+                WorkspaceEntryKind::Directory => {
+                    if !is_recovery_dir_name(&entry.name) && entry.name != ".git" {
+                        queue.push_back(rel);
+                    }
+                }
+                WorkspaceEntryKind::File => {
+                    files.push(rel);
+                    if files.len() >= max_files {
+                        break;
+                    }
+                }
+                WorkspaceEntryKind::Symlink | WorkspaceEntryKind::Other => {}
+            }
+        }
+    }
+
+    files.sort_by_key(|p| normalize_rel_display(p));
+    files
+}
+
 #[derive(Clone, Debug)]
 enum StoredNode {
     File(String),
@@ -310,6 +374,7 @@ struct MemoryFsState {
 /// Thread-safe in-memory workspace backend preserving `C-012` save/recovery/conflict semantics
 /// for UI verification while `crates/ui` awaits shared Cargo `Grant` or `crates/app` wiring.
 pub struct InMemoryWorkspaceBackend {
+    id: WorkspaceId,
     name: String,
     state: Mutex<MemoryFsState>,
 }
@@ -319,6 +384,7 @@ impl InMemoryWorkspaceBackend {
         let mut dirs = BTreeSet::new();
         dirs.insert(PathBuf::new());
         Self {
+            id: next_workspace_id(),
             name: name.into(),
             state: Mutex::new(MemoryFsState {
                 nodes: BTreeMap::new(),
@@ -404,6 +470,10 @@ impl InMemoryWorkspaceBackend {
 }
 
 impl WorkspaceBackend for InMemoryWorkspaceBackend {
+    fn workspace_id(&self) -> WorkspaceId {
+        self.id
+    }
+
     fn workspace_name(&self) -> &str {
         &self.name
     }
@@ -696,5 +766,20 @@ mod tests {
             .save(Path::new("README.md"), &opened.text, "bad\0text".into())
             .expect_err("must reject NUL byte");
         assert_eq!(err.cause, ServiceError::UnsupportedContent);
+    }
+
+    #[test]
+    fn workspaces_have_unique_ids_and_quick_open_collects_only_regular_files() {
+        let ws_a = InMemoryWorkspaceBackend::demo_workspace();
+        let ws_b = InMemoryWorkspaceBackend::empty("otra-carpeta");
+        assert_ne!(ws_a.workspace_id(), ws_b.workspace_id());
+
+        ws_a.insert_file(".git/HEAD", "ref: refs/heads/main\n");
+        let files = collect_workspace_file_paths(ws_a.as_ref(), 128);
+        assert!(files.contains(&PathBuf::from("README.md")));
+        assert!(files.contains(&PathBuf::from("src/main.rs")));
+        assert!(files.iter().all(|p| !path_is_inside_recovery(p)));
+        assert!(files.iter().all(|p| !p.starts_with(".git")));
+        assert!(!files.contains(&PathBuf::from("external-link")));
     }
 }

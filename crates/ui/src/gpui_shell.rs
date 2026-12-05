@@ -1,25 +1,31 @@
 //! Native GPUI shell renderer for Nexo IDE (`A-010`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, SharedString, Stateful, Window, WindowBounds, WindowOptions, actions, deferred, div,
-    prelude::*, px, size, svg,
+    Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, SharedString, Stateful, Window, WindowBounds, WindowOptions,
+    actions, deferred, div, prelude::*, px, size, svg,
 };
+use nexo_contracts::{Revision, WorkspaceId};
 
 use crate::assets::{NexoAssets, icon_for_filename};
 use crate::explorer::{
-    ExplorerState, InMemoryWorkspaceBackend, WorkspaceBackend, WorkspaceEntryKind,
-    fetch_directory_snapshot, normalize_rel_display,
+    ExplorerState, InMemoryWorkspaceBackend, OpenedWorkspaceFile, WorkspaceBackend,
+    WorkspaceEntryKind, collect_workspace_file_paths, fetch_directory_snapshot,
+    normalize_rel_display, path_is_inside_recovery,
 };
 use crate::gpui_editor::{EditorView, bind_editor_keys};
+use crate::palette::{
+    IdeCommandId, PaletteEntry, PaletteMode, PaletteState, WorkspaceSwitchPrompt,
+};
 use crate::shell::{
     ACTIVITY_RAIL_WIDTH, BottomTab, FocusZone, MIN_EDITOR_WIDTH, SPLITTER_HIT_PX,
     STATUS_BAR_HEIGHT, ShellState, SidebarView, SplitterTarget, TITLE_BAR_HEIGHT,
@@ -28,7 +34,7 @@ use crate::tabs::{
     DocumentSyncState, ReloadCompletionEffect, SaveCompletionEffect, TabId, TabManager,
     describe_service_error,
 };
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeId};
 
 actions!(
     nexo_shell,
@@ -41,7 +47,11 @@ actions!(
         TabNext,
         TabPrev,
         CycleTheme,
+        OpenFolder,
+        OpenQuickOpen,
+        OpenCommandPalette,
         SaveActiveFile,
+        ReloadActiveFile,
         CloseActiveTab,
         NextDocumentTab,
         PrevDocumentTab,
@@ -109,10 +119,101 @@ struct DragSplitter {
     start_size: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ShellOptions {
     pub auto_verify_secs: Option<u64>,
     pub log_file: Option<PathBuf>,
+}
+
+/// User interface preferences persisted per workspace.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellPreferences {
+    pub theme: Option<String>,
+}
+
+/// Ordered open document tabs and focused tab index for persistence.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellSessionSnapshot {
+    pub tabs: Vec<PathBuf>,
+    pub active_tab: Option<usize>,
+}
+
+/// Complete serializable UI state snapshot delivered off the UI thread to `crates/app`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellPersistedState {
+    pub workspace_id: WorkspaceId,
+    pub preferences: ShellPreferences,
+    pub session: ShellSessionSnapshot,
+}
+
+/// Initial preferences, restored files, and diagnostics injected into `nexo-ui`.
+#[derive(Clone, Debug, Default)]
+pub struct RestoredWorkspaceState {
+    pub preferences: ShellPreferences,
+    pub tabs: Vec<OpenedWorkspaceFile>,
+    pub active_tab: Option<usize>,
+    pub skipped: Vec<PathBuf>,
+    pub diagnostic: Option<String>,
+}
+
+/// Opened workspace bundle returned by `WorkspaceOpenCallback`.
+#[derive(Clone)]
+pub struct LoadedWorkspaceLaunch {
+    pub backend: Arc<dyn WorkspaceBackend>,
+    pub restored: RestoredWorkspaceState,
+    pub on_persist_state: Option<StatePersistCallback>,
+}
+
+pub type WorkspaceOpenCallback =
+    Arc<dyn Fn(&Path) -> Result<LoadedWorkspaceLaunch, String> + Send + Sync>;
+
+pub type StatePersistCallback =
+    Arc<dyn Fn(ShellPersistedState) -> Result<(), String> + Send + Sync>;
+
+/// Production and demo launch configuration for `NexoShellView` and `run_shell_with_config`.
+#[derive(Clone)]
+pub struct ShellLaunchConfig {
+    pub initial_backend: Option<Arc<dyn WorkspaceBackend>>,
+    pub initial_state: RestoredWorkspaceState,
+    pub empty_workspace_notice: Option<String>,
+    pub open_workspace: Option<WorkspaceOpenCallback>,
+    pub on_persist_state: Option<StatePersistCallback>,
+    pub options: ShellOptions,
+    demo_preset: bool,
+}
+
+impl Default for ShellLaunchConfig {
+    fn default() -> Self {
+        Self::production(ShellOptions::default())
+    }
+}
+
+impl ShellLaunchConfig {
+    /// Clean production startup without demo files.
+    pub fn production(options: ShellOptions) -> Self {
+        Self {
+            initial_backend: None,
+            initial_state: RestoredWorkspaceState::default(),
+            empty_workspace_notice: None,
+            open_workspace: None,
+            on_persist_state: None,
+            options,
+            demo_preset: false,
+        }
+    }
+
+    /// Demo startup backed by `InMemoryWorkspaceBackend::demo_workspace()`.
+    pub fn demo(options: ShellOptions) -> Self {
+        Self {
+            initial_backend: Some(InMemoryWorkspaceBackend::demo_workspace()),
+            initial_state: RestoredWorkspaceState::default(),
+            empty_workspace_notice: None,
+            open_workspace: None,
+            on_persist_state: None,
+            options,
+            demo_preset: true,
+        }
+    }
 }
 
 impl ShellOptions {
@@ -148,6 +249,8 @@ struct ZoneFocusHandles {
     bottom: FocusHandle,
     secondary: FocusHandle,
     status: FocusHandle,
+    palette: FocusHandle,
+    modal: FocusHandle,
 }
 
 impl ZoneFocusHandles {
@@ -160,6 +263,8 @@ impl ZoneFocusHandles {
             bottom: cx.focus_handle().tab_index(4).tab_stop(true),
             secondary: cx.focus_handle().tab_index(5).tab_stop(true),
             status: cx.focus_handle().tab_index(6).tab_stop(true),
+            palette: cx.focus_handle(),
+            modal: cx.focus_handle(),
         }
     }
 
@@ -195,12 +300,676 @@ struct ContextMenuState {
     target: ContextMenuTarget,
 }
 
+/// Per-tab snapshot captured before async workspace switching to detect concurrent edits or I/O.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TabSwitchFingerprint {
+    pub tab_id: TabId,
+    pub model_generation: u64,
+    pub revision: Revision,
+    pub is_dirty: bool,
+    pub save_in_flight: bool,
+    pub reload_in_flight: bool,
+}
+
+/// Authorized origin workspace state used to revalidate after deferred workspace loading or exit drain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceSwitchAuthorization {
+    pub origin_workspace_id: Option<WorkspaceId>,
+    pub origin_epoch: u64,
+    pub origin_theme: ThemeId,
+    pub origin_focus: FocusZone,
+    pub origin_active_tab: Option<TabId>,
+    pub origin_persist_seq: u64,
+    pub discard_authorized: bool,
+    pub fingerprints: Vec<TabSwitchFingerprint>,
+}
+
+/// Snapshot of current UI session metadata passed into `WorkspaceSwitchCoordinator`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellRuntimeSnapshot {
+    pub workspace_id: Option<WorkspaceId>,
+    pub epoch: u64,
+    pub theme_id: ThemeId,
+    pub focus_zone: FocusZone,
+    pub active_tab: Option<TabId>,
+    pub persist_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SwitchValidationResult {
+    Valid,
+    Invalidated { reason: &'static str },
+}
+
+/// Deterministic state machine for validating `"Guardar todo y abrir"` and deferred workspace
+/// switches across concurrent edits, reloads, or new saves.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceSwitchCoordinator {
+    pub pending_save_all_target: Option<PathBuf>,
+    pub in_flight_open: Option<(u64, PathBuf, WorkspaceSwitchAuthorization)>,
+    next_seq: u64,
+}
+
+impl Default for WorkspaceSwitchCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkspaceSwitchCoordinator {
+    pub fn new() -> Self {
+        Self {
+            pending_save_all_target: None,
+            in_flight_open: None,
+            next_seq: 0,
+        }
+    }
+
+    pub fn cancel_pending_save_all(&mut self) -> bool {
+        self.pending_save_all_target.take().is_some()
+    }
+
+    pub fn begin_save_all(&mut self, target_dir: PathBuf) {
+        self.pending_save_all_target = Some(target_dir);
+    }
+
+    /// Evaluates whether `"Guardar todo y abrir"` can proceed after a save completes or an edit
+    /// occurs. Returns `Some(target_dir)` when every tab is clean and idle.
+    pub fn evaluate_save_all_progress(
+        &mut self,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> Result<Option<PathBuf>, &'static str> {
+        let Some(target) = self.pending_save_all_target.clone() else {
+            return Ok(None);
+        };
+        let mut any_saving = false;
+        let mut any_reloading = false;
+        for tab in &tabs.tabs {
+            let (_, is_dirty) = inspect_editor(tab.id);
+            let saving = tab.is_saving || tab.active_save_seq.is_some();
+            let reloading = tab.active_reload_seq.is_some();
+            if reloading {
+                any_reloading = true;
+            }
+            if is_dirty && !saving {
+                self.pending_save_all_target = None;
+                return Err("Cambio de carpeta cancelado por ediciones posteriores al guardado.");
+            }
+            if saving {
+                any_saving = true;
+            }
+        }
+        if any_reloading {
+            self.pending_save_all_target = None;
+            return Err("Cambio de carpeta cancelado por recarga concurrente desde disco.");
+        }
+        if !any_saving {
+            self.pending_save_all_target = None;
+            return Ok(Some(target));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_open(
+        &mut self,
+        target_dir: PathBuf,
+        runtime: ShellRuntimeSnapshot,
+        discard_authorized: bool,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> u64 {
+        self.pending_save_all_target = None;
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let auth = authorize_workspace_switch(runtime, discard_authorized, tabs, inspect_editor);
+        self.in_flight_open = Some((seq, target_dir, auth));
+        seq
+    }
+
+    pub fn finish_open(
+        &mut self,
+        seq: u64,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> Option<(PathBuf, SwitchValidationResult)> {
+        let (expected_seq, _, _) = self.in_flight_open.as_ref()?;
+        if *expected_seq != seq {
+            return None;
+        }
+        let (_, target_dir, auth) = self.in_flight_open.take()?;
+        let validation = revalidate_workspace_switch(&auth, runtime, tabs, inspect_editor);
+        Some((target_dir, validation))
+    }
+}
+
+pub fn capture_tab_fingerprints(
+    tabs: &TabManager,
+    inspect_editor: impl Fn(TabId) -> (Revision, bool),
+) -> Vec<TabSwitchFingerprint> {
+    tabs.tabs
+        .iter()
+        .map(|tab| {
+            let (revision, is_dirty) = inspect_editor(tab.id);
+            TabSwitchFingerprint {
+                tab_id: tab.id,
+                model_generation: tab.model_generation,
+                revision,
+                is_dirty,
+                save_in_flight: tab.is_saving || tab.active_save_seq.is_some(),
+                reload_in_flight: tab.active_reload_seq.is_some(),
+            }
+        })
+        .collect()
+}
+
+pub fn authorize_workspace_switch(
+    runtime: ShellRuntimeSnapshot,
+    discard_authorized: bool,
+    tabs: &TabManager,
+    inspect_editor: impl Fn(TabId) -> (Revision, bool),
+) -> WorkspaceSwitchAuthorization {
+    WorkspaceSwitchAuthorization {
+        origin_workspace_id: runtime.workspace_id,
+        origin_epoch: runtime.epoch,
+        origin_theme: runtime.theme_id,
+        origin_focus: runtime.focus_zone,
+        origin_active_tab: runtime.active_tab,
+        origin_persist_seq: runtime.persist_seq,
+        discard_authorized,
+        fingerprints: capture_tab_fingerprints(tabs, inspect_editor),
+    }
+}
+
+pub fn revalidate_workspace_switch(
+    auth: &WorkspaceSwitchAuthorization,
+    runtime: ShellRuntimeSnapshot,
+    tabs: &TabManager,
+    inspect_editor: impl Fn(TabId) -> (Revision, bool),
+) -> SwitchValidationResult {
+    if runtime.workspace_id != auth.origin_workspace_id || runtime.epoch != auth.origin_epoch {
+        return SwitchValidationResult::Invalidated {
+            reason: "El workspace activo cambió antes de completar la operación.",
+        };
+    }
+    if runtime.theme_id != auth.origin_theme
+        || runtime.focus_zone != auth.origin_focus
+        || runtime.active_tab != auth.origin_active_tab
+        || runtime.persist_seq != auth.origin_persist_seq
+    {
+        return SwitchValidationResult::Invalidated {
+            reason: "Las preferencias, el foco o las pestañas cambiaron durante la carga; se conservó el estado vigente.",
+        };
+    }
+    let current = capture_tab_fingerprints(tabs, inspect_editor);
+    if !auth.discard_authorized
+        && current
+            .iter()
+            .any(|fp| fp.is_dirty || fp.save_in_flight || fp.reload_in_flight)
+    {
+        return SwitchValidationResult::Invalidated {
+            reason: "Se detectaron modificaciones o guardados durante la operación.",
+        };
+    }
+    if current != auth.fingerprints {
+        return SwitchValidationResult::Invalidated {
+            reason: "El estado de las pestañas cambió tras confirmar; vuelve a decidir.",
+        };
+    }
+    SwitchValidationResult::Valid
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PersistDrainOutcome {
+    Completed { error: Option<String> },
+    TimedOut,
+    WorkerStopped,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExitPromptState {
+    pub dirty_titles: Vec<String>,
+    pub saving_tabs: Vec<TabId>,
+    pub persist_error: Option<String>,
+}
+
+/// Fail-closed policy for native window close callbacks: any update error keeps the window open.
+pub fn fail_closed_close_result(update_result: Option<bool>) -> bool {
+    matches!(update_result, Some(true))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitStep {
+    KeepOpen,
+    StartPersistDrain { discard_dirty: bool },
+    QuitNow,
+}
+
+/// Unified exit state machine for `Ctrl+Q`, native window close, save-all, discard, retry, and
+/// quit-without-session. Preserves exact document authorizations across persistence retries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExitCoordinator {
+    pub authorization: Option<WorkspaceSwitchAuthorization>,
+    pub save_all_pending: bool,
+    pub drain_in_flight: bool,
+    pub authorized_to_quit: bool,
+    pub prompt: Option<ExitPromptState>,
+}
+
+impl ExitCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn request_exit(
+        &mut self,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> ExitStep {
+        if self.authorized_to_quit {
+            return ExitStep::QuitNow;
+        }
+        if self.drain_in_flight {
+            return ExitStep::KeepOpen;
+        }
+        let (dirty_titles, _dirty_ids, saving_ids) = collect_unsaved_for_switch(tabs, |id| {
+            let (_, dirty) = inspect_editor(id);
+            dirty
+        });
+        let reloading = tabs.tabs.iter().any(|t| t.active_reload_seq.is_some());
+        if !dirty_titles.is_empty() || !saving_ids.is_empty() || reloading {
+            self.authorization = None;
+            self.prompt = Some(ExitPromptState {
+                dirty_titles,
+                saving_tabs: saving_ids,
+                persist_error: None,
+            });
+            return ExitStep::KeepOpen;
+        }
+        self.authorization = Some(authorize_workspace_switch(
+            runtime,
+            false,
+            tabs,
+            inspect_editor,
+        ));
+        ExitStep::StartPersistDrain {
+            discard_dirty: false,
+        }
+    }
+
+    pub fn authorize_discard_and_exit(
+        &mut self,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> ExitStep {
+        self.save_all_pending = false;
+        self.prompt = None;
+        self.authorization = Some(authorize_workspace_switch(
+            runtime,
+            true,
+            tabs,
+            inspect_editor,
+        ));
+        ExitStep::StartPersistDrain {
+            discard_dirty: true,
+        }
+    }
+
+    pub fn mark_drain_started(&mut self, enqueued_seq: Option<u64>) {
+        self.drain_in_flight = true;
+        if let (Some(seq), Some(auth)) = (enqueued_seq, self.authorization.as_mut()) {
+            auth.origin_persist_seq = seq;
+        }
+    }
+
+    pub fn finish_drain(
+        &mut self,
+        outcome: PersistDrainOutcome,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> Result<ExitStep, &'static str> {
+        self.drain_in_flight = false;
+        self.revalidate_authorization(runtime, tabs, &inspect_editor)?;
+        match outcome {
+            PersistDrainOutcome::Completed { error: None } => {
+                self.prompt = None;
+                self.authorized_to_quit = true;
+                Ok(ExitStep::QuitNow)
+            }
+            PersistDrainOutcome::Completed { error: Some(err) } => {
+                self.prompt = Some(ExitPromptState {
+                    dirty_titles: Vec::new(),
+                    saving_tabs: Vec::new(),
+                    persist_error: Some(err),
+                });
+                Ok(ExitStep::KeepOpen)
+            }
+            PersistDrainOutcome::TimedOut => {
+                self.prompt = Some(ExitPromptState {
+                    dirty_titles: Vec::new(),
+                    saving_tabs: Vec::new(),
+                    persist_error: Some("Tiempo de espera agotado al persistir la sesión.".into()),
+                });
+                Ok(ExitStep::KeepOpen)
+            }
+            PersistDrainOutcome::WorkerStopped => {
+                self.prompt = Some(ExitPromptState {
+                    dirty_titles: Vec::new(),
+                    saving_tabs: Vec::new(),
+                    persist_error: Some(
+                        "El escritor de sesión se detuvo antes de confirmar el guardado.".into(),
+                    ),
+                });
+                Ok(ExitStep::KeepOpen)
+            }
+        }
+    }
+
+    pub fn retry_persist_and_exit(
+        &mut self,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> Result<ExitStep, &'static str> {
+        if self.drain_in_flight {
+            return Ok(ExitStep::KeepOpen);
+        }
+        self.revalidate_authorization(runtime, tabs, &inspect_editor)?;
+        let discard_dirty = self
+            .authorization
+            .as_ref()
+            .is_some_and(|a| a.discard_authorized);
+        self.prompt = None;
+        Ok(ExitStep::StartPersistDrain { discard_dirty })
+    }
+
+    /// Authorizes skipping session metadata persistence ONLY when the preserved document
+    /// authorization still matches every live tab; never discards unconfirmed code edits.
+    pub fn exit_without_saving_session(
+        &mut self,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: impl Fn(TabId) -> (Revision, bool),
+    ) -> Result<ExitStep, &'static str> {
+        self.revalidate_authorization(runtime, tabs, &inspect_editor)?;
+        self.prompt = None;
+        self.authorized_to_quit = true;
+        Ok(ExitStep::QuitNow)
+    }
+
+    fn revalidate_authorization(
+        &mut self,
+        runtime: ShellRuntimeSnapshot,
+        tabs: &TabManager,
+        inspect_editor: &impl Fn(TabId) -> (Revision, bool),
+    ) -> Result<(), &'static str> {
+        let Some(auth) = self.authorization.as_ref() else {
+            self.open_dirty_prompt_if_needed(tabs, inspect_editor);
+            return Err("No existe una autorización vigente para cerrar.");
+        };
+        if let SwitchValidationResult::Invalidated { reason } =
+            revalidate_workspace_switch(auth, runtime, tabs, inspect_editor)
+        {
+            self.authorization = None;
+            self.open_dirty_prompt_if_needed(tabs, inspect_editor);
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    fn open_dirty_prompt_if_needed(
+        &mut self,
+        tabs: &TabManager,
+        inspect_editor: &impl Fn(TabId) -> (Revision, bool),
+    ) {
+        let (dirty_titles, _dirty_ids, saving_ids) = collect_unsaved_for_switch(tabs, |id| {
+            let (_, dirty) = inspect_editor(id);
+            dirty
+        });
+        let reloading = tabs.tabs.iter().any(|t| t.active_reload_seq.is_some());
+        if !dirty_titles.is_empty() || !saving_ids.is_empty() || reloading {
+            self.prompt = Some(ExitPromptState {
+                dirty_titles,
+                saving_tabs: saving_ids,
+                persist_error: None,
+            });
+        } else {
+            self.prompt = None;
+        }
+    }
+}
+
+struct QueuedPersistJob {
+    seq: u64,
+    epoch: u64,
+    state: ShellPersistedState,
+    callback: StatePersistCallback,
+}
+
+struct PersistQueueState {
+    next_seq: u64,
+    active_job: bool,
+    worker_alive: bool,
+    pending: VecDeque<QueuedPersistJob>,
+    last_error: Option<(u64, WorkspaceId, String)>,
+    closed: bool,
+}
+
+impl Default for PersistQueueState {
+    fn default() -> Self {
+        Self {
+            next_seq: 0,
+            active_job: false,
+            worker_alive: true,
+            pending: VecDeque::new(),
+            last_error: None,
+            closed: false,
+        }
+    }
+}
+
+struct OrderedPersistenceShared {
+    state: Mutex<PersistQueueState>,
+    cv: Condvar,
+}
+
+/// Serialized single-writer persistence worker executing state snapshots strictly in emit order
+/// off the UI thread, catching callback panics, supporting bounded drains, and surfacing errors.
+#[derive(Clone)]
+pub struct OrderedPersistenceQueue {
+    shared: Arc<OrderedPersistenceShared>,
+    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl Default for OrderedPersistenceQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderedPersistenceQueue {
+    pub fn new() -> Self {
+        let shared = Arc::new(OrderedPersistenceShared {
+            state: Mutex::new(PersistQueueState::default()),
+            cv: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let join = std::thread::Builder::new()
+            .name("nexo-persist".to_string())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut guard = worker_shared.state.lock().expect("persist lock");
+                        while guard.pending.is_empty() && !guard.closed {
+                            guard = worker_shared.cv.wait(guard).expect("persist condvar");
+                        }
+                        if guard.pending.is_empty() && guard.closed {
+                            guard.worker_alive = false;
+                            worker_shared.cv.notify_all();
+                            return;
+                        }
+                        guard.active_job = true;
+                        guard.pending.pop_front().expect("checked non-empty")
+                    };
+
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (job.callback)(job.state.clone())
+                    }));
+
+                    let mut guard = worker_shared.state.lock().expect("persist lock");
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            guard.last_error = Some((job.seq, job.state.workspace_id, err));
+                        }
+                        Err(_) => {
+                            guard.last_error = Some((
+                                job.seq,
+                                job.state.workspace_id,
+                                "El escritor de sesión falló inesperadamente (panic).".into(),
+                            ));
+                        }
+                    }
+                    guard.active_job = false;
+                    if guard.pending.is_empty() || guard.closed {
+                        worker_shared.cv.notify_all();
+                    }
+                }
+            })
+            .expect("spawn persistence thread");
+        Self {
+            shared,
+            handle: Arc::new(Mutex::new(Some(join))),
+        }
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.shared.state.lock().expect("persist lock").next_seq
+    }
+
+    pub fn enqueue(
+        &self,
+        epoch: u64,
+        state: ShellPersistedState,
+        callback: StatePersistCallback,
+    ) -> Result<u64, &'static str> {
+        let mut guard = self.shared.state.lock().expect("persist lock");
+        if guard.closed || !guard.worker_alive {
+            return Err("El trabajador de persistencia ya está detenido.");
+        }
+        guard.next_seq += 1;
+        let seq = guard.next_seq;
+        let ws_id = state.workspace_id;
+        if let Some(last) = guard.pending.back_mut()
+            && last.epoch == epoch
+            && last.state.workspace_id == ws_id
+        {
+            last.seq = seq;
+            last.state = state;
+            last.callback = callback;
+        } else {
+            guard.pending.push_back(QueuedPersistJob {
+                seq,
+                epoch,
+                state,
+                callback,
+            });
+        }
+        self.shared.cv.notify_all();
+        Ok(seq)
+    }
+
+    /// Bounded drain returning completion/error, timeout, or stopped-worker status.
+    pub fn flush_with_timeout(&self, timeout: Duration) -> PersistDrainOutcome {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.shared.state.lock().expect("persist lock");
+        loop {
+            if !guard.active_job && guard.pending.is_empty() {
+                let error = guard.last_error.take().map(|(_, _, msg)| msg);
+                return PersistDrainOutcome::Completed { error };
+            }
+            if !guard.worker_alive {
+                return PersistDrainOutcome::WorkerStopped;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return PersistDrainOutcome::TimedOut;
+            }
+            let (next_guard, wait_res) = self
+                .shared
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .expect("persist timeout condvar");
+            guard = next_guard;
+            if wait_res.timed_out()
+                && (guard.active_job || !guard.pending.is_empty())
+                && Instant::now() >= deadline
+            {
+                return if !guard.worker_alive {
+                    PersistDrainOutcome::WorkerStopped
+                } else {
+                    PersistDrainOutcome::TimedOut
+                };
+            }
+        }
+    }
+
+    pub fn flush(&self) -> PersistDrainOutcome {
+        self.flush_with_timeout(Duration::from_secs(5))
+    }
+
+    pub fn take_error_for_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+        latest_seq: u64,
+    ) -> Option<String> {
+        let mut guard = self.shared.state.lock().expect("persist lock");
+        if let Some((seq, ws, _)) = guard.last_error.as_ref()
+            && *ws == workspace_id
+            && *seq >= latest_seq
+        {
+            return guard.last_error.take().map(|(_, _, msg)| msg);
+        }
+        None
+    }
+
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> PersistDrainOutcome {
+        {
+            let mut guard = self.shared.state.lock().expect("persist lock");
+            guard.closed = true;
+            self.shared.cv.notify_all();
+        }
+        let outcome = self.flush_with_timeout(timeout);
+        let worker_exited = !self.shared.state.lock().expect("persist lock").worker_alive;
+        if worker_exited && let Some(join) = self.handle.lock().expect("handle lock").take() {
+            let _ = join.join();
+        }
+        outcome
+    }
+}
+
 pub struct NexoShellView {
     state: ShellState,
     theme: Theme,
     handles: ZoneFocusHandles,
-    backend: Arc<dyn WorkspaceBackend>,
+    backend: Option<Arc<dyn WorkspaceBackend>>,
+    workspace_epoch: u64,
+    persist_seq: u64,
+    persist_queue: OrderedPersistenceQueue,
+    switch_coord: WorkspaceSwitchCoordinator,
     explorer: ExplorerState,
+    quick_open_files: Vec<PathBuf>,
+    palette: PaletteState,
+    switch_prompt: Option<WorkspaceSwitchPrompt>,
+    exit_coord: ExitCoordinator,
+    open_workspace_cb: Option<WorkspaceOpenCallback>,
+    persist_state_cb: Option<StatePersistCallback>,
+    empty_workspace_notice: Option<String>,
     tabs: TabManager,
     editors: HashMap<TabId, Entity<EditorView>>,
     context_menu: Option<ContextMenuState>,
@@ -209,10 +978,17 @@ pub struct NexoShellView {
     resize_events: usize,
 }
 
+impl Drop for NexoShellView {
+    fn drop(&mut self) {
+        let _ = self
+            .persist_queue
+            .shutdown_with_timeout(Duration::from_millis(50));
+    }
+}
+
 impl NexoShellView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let backend: Arc<dyn WorkspaceBackend> = InMemoryWorkspaceBackend::demo_workspace();
-        Self::new_with_backend(backend, window, cx)
+        Self::new_with_config(ShellLaunchConfig::demo(ShellOptions::default()), window, cx)
     }
 
     pub fn new_with_backend(
@@ -220,31 +996,420 @@ impl NexoShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+        cfg.initial_backend = Some(backend);
+        Self::new_with_config(cfg, window, cx)
+    }
+
+    pub fn new_with_config(
+        config: ShellLaunchConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut state = ShellState::default();
         let vp = window.viewport_size();
         state.apply_viewport(f32::from(vp.width), f32::from(vp.height));
+        if let Some(theme_id) = ThemeId::from_slug(
+            config
+                .initial_state
+                .preferences
+                .theme
+                .as_deref()
+                .unwrap_or_default(),
+        ) {
+            state.theme_id = theme_id;
+        }
         let theme = Theme::builtin(state.theme_id);
         let handles = ZoneFocusHandles::new(cx);
-        let explorer = ExplorerState::new(backend.workspace_name());
+        let initial_name = config
+            .initial_backend
+            .as_ref()
+            .map(|b| b.workspace_name().to_string())
+            .unwrap_or_else(|| "Sin workspace".to_string());
+        let explorer = ExplorerState::new(initial_name);
+        let empty_notice = config.empty_workspace_notice.clone();
 
         let mut view = Self {
             state,
             theme,
             handles,
-            backend,
+            backend: config.initial_backend,
+            workspace_epoch: 1,
+            persist_seq: 0,
+            persist_queue: OrderedPersistenceQueue::new(),
+            switch_coord: WorkspaceSwitchCoordinator::new(),
             explorer,
+            quick_open_files: Vec::new(),
+            palette: PaletteState::default(),
+            switch_prompt: None,
+            exit_coord: ExitCoordinator::new(),
+            open_workspace_cb: config.open_workspace,
+            persist_state_cb: config.on_persist_state,
+            empty_workspace_notice: empty_notice.clone(),
             tabs: TabManager::new(),
             editors: HashMap::new(),
             context_menu: None,
-            status_notice: None,
+            status_notice: empty_notice,
             dragging: None,
             resize_events: 0,
         };
-        view.refresh_explorer_dir(PathBuf::new(), cx);
-        view.refresh_explorer_dir(PathBuf::from("src"), cx);
-        view.open_workspace_file(PathBuf::from("README.md"), false, true, cx);
+
+        if view.backend.is_some() {
+            view.apply_restored_state(&config.initial_state, false, cx);
+            view.refresh_explorer_dir(PathBuf::new(), cx);
+            view.refresh_quick_open_index(cx);
+            if config.demo_preset {
+                view.explorer.expand_dir(Path::new("src"));
+                view.refresh_explorer_dir(PathBuf::from("src"), cx);
+                if view.tabs.tabs.is_empty() {
+                    view.open_workspace_file(PathBuf::from("README.md"), false, true, cx);
+                }
+            }
+        } else {
+            view.state.focus_zone = FocusZone::PrimarySidebar;
+        }
+
         view.focus_active_zone(window, cx);
+        let root_entity = cx.entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let allow =
+                root_entity.update(cx, |view, cx| view.handle_window_should_close(window, cx));
+            fail_closed_close_result(Some(allow))
+        });
         view
+    }
+
+    fn current_workspace_token(&self) -> Option<(WorkspaceId, u64)> {
+        self.backend
+            .as_ref()
+            .map(|b| (b.workspace_id(), self.workspace_epoch))
+    }
+
+    fn runtime_snapshot(&self) -> ShellRuntimeSnapshot {
+        ShellRuntimeSnapshot {
+            workspace_id: self.backend.as_ref().map(|b| b.workspace_id()),
+            epoch: self.workspace_epoch,
+            theme_id: self.state.theme_id,
+            focus_zone: self.state.focus_zone,
+            active_tab: self.tabs.active,
+            persist_seq: self.persist_seq,
+        }
+    }
+
+    fn is_workspace_current(&self, expected: (WorkspaceId, u64)) -> bool {
+        self.current_workspace_token() == Some(expected)
+    }
+
+    fn workspace_display_name(&self) -> &str {
+        self.backend
+            .as_ref()
+            .map(|b| b.workspace_name())
+            .unwrap_or("Sin carpeta")
+    }
+
+    fn apply_theme_id(&mut self, theme_id: ThemeId, persist: bool, cx: &mut Context<Self>) {
+        self.state.theme_id = theme_id;
+        self.theme = Theme::builtin(theme_id);
+        let next_theme = self.theme.clone();
+        for editor in self.editors.values() {
+            let cloned = next_theme.clone();
+            editor.update(cx, |ed, cx| ed.set_theme(cloned, cx));
+        }
+        log::info!(target: "nexo_shell", "theme_changed id={}", self.theme.id);
+        if persist {
+            self.schedule_persist_state(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_restored_state(
+        &mut self,
+        restored: &RestoredWorkspaceState,
+        apply_theme: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if apply_theme
+            && let Some(slug) = restored.preferences.theme.as_deref()
+            && let Some(theme_id) = ThemeId::from_slug(slug)
+        {
+            self.apply_theme_id(theme_id, false, cx);
+        }
+
+        for opened in &restored.tabs {
+            let title = opened
+                .relative_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| normalize_rel_display(&opened.relative_path));
+            let ro = path_is_inside_recovery(&opened.relative_path);
+            self.mount_editor_tab_internal(
+                title,
+                Some(opened.relative_path.clone()),
+                opened.text.clone(),
+                ro,
+                false,
+                false,
+                cx,
+            );
+        }
+
+        if let Some(active_idx) = restored.active_tab
+            && let Some(tab) = self.tabs.tabs.get(active_idx)
+        {
+            let target_id = tab.id;
+            self.tabs.activate(target_id);
+        }
+
+        if !self.tabs.tabs.is_empty() {
+            self.state.focus_zone = FocusZone::EditorArea;
+        }
+
+        let mut notices = Vec::new();
+        if !restored.skipped.is_empty() {
+            notices.push(format!(
+                "Sesión restaurada ({} omitida(s))",
+                restored.skipped.len()
+            ));
+        }
+        if let Some(diag) = &restored.diagnostic {
+            notices.push(format!("Aviso de sesión: {diag}"));
+        }
+        if !notices.is_empty() {
+            self.status_notice = Some(notices.join(" · "));
+        }
+    }
+
+    fn schedule_persist_state(&mut self, cx: &mut Context<Self>) {
+        let Some(cb) = self.persist_state_cb.clone() else {
+            return;
+        };
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let ws_id = backend.workspace_id();
+        let epoch = self.workspace_epoch;
+        let expected_ws = (ws_id, epoch);
+        let snapshot = build_persisted_state(ws_id, self.state.theme_id, &self.tabs);
+        let Ok(seq) = self.persist_queue.enqueue(epoch, snapshot, cb) else {
+            self.status_notice = Some("El trabajador de persistencia ya está detenido.".into());
+            cx.notify();
+            return;
+        };
+        self.persist_seq = seq;
+
+        let queue = self.persist_queue.clone();
+        let task = cx.background_spawn(async move {
+            match queue.flush_with_timeout(Duration::from_secs(2)) {
+                PersistDrainOutcome::Completed { .. } => queue.take_error_for_workspace(ws_id, seq),
+                PersistDrainOutcome::TimedOut => {
+                    Some("Tiempo de espera agotado al persistir la sesión.".into())
+                }
+                PersistDrainOutcome::WorkerStopped => {
+                    Some("El escritor de sesión se detuvo inesperadamente.".into())
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let err_opt = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) || seq != view.persist_seq {
+                    return;
+                }
+                if let Some(err) = err_opt {
+                    log::warn!(target: "nexo_shell", "persist_state_failed err={err}");
+                    view.status_notice = Some(format!("No se pudo guardar la sesión: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.request_app_exit(window, cx)
+    }
+
+    fn on_quit_requested(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_app_exit(window, cx) {
+            cx.quit();
+        }
+    }
+
+    fn request_app_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.context_menu = None;
+        self.palette.close();
+        let runtime = self.runtime_snapshot();
+        let editors = &self.editors;
+        let step = self.exit_coord.request_exit(runtime, &self.tabs, |id| {
+            Self::inspect_editor_map(editors, id, cx)
+        });
+        match step {
+            ExitStep::QuitNow => true,
+            ExitStep::KeepOpen => {
+                self.focus_active_zone(window, cx);
+                cx.notify();
+                false
+            }
+            ExitStep::StartPersistDrain { .. } => {
+                self.start_exit_persist_drain(cx);
+                false
+            }
+        }
+    }
+
+    fn begin_save_all_and_exit(&mut self, cx: &mut Context<Self>) {
+        self.exit_coord.prompt = None;
+        let (_dirty_titles, dirty_ids, saving_ids) = collect_unsaved_for_switch(&self.tabs, |id| {
+            self.editors
+                .get(&id)
+                .is_some_and(|ed| ed.read(cx).model.is_dirty())
+        });
+        if !saving_ids.is_empty() || self.tabs.tabs.iter().any(|t| t.active_reload_seq.is_some()) {
+            self.status_notice =
+                Some("Hay operaciones de disco en curso; espera antes de salir.".into());
+            cx.notify();
+            return;
+        }
+        if dirty_ids.is_empty() {
+            let runtime = self.runtime_snapshot();
+            let editors = &self.editors;
+            let step = self.exit_coord.request_exit(runtime, &self.tabs, |id| {
+                Self::inspect_editor_map(editors, id, cx)
+            });
+            match step {
+                ExitStep::QuitNow => cx.quit(),
+                ExitStep::StartPersistDrain { .. } => self.start_exit_persist_drain(cx),
+                ExitStep::KeepOpen => cx.notify(),
+            }
+            return;
+        }
+        self.exit_coord.save_all_pending = true;
+        for tab_id in dirty_ids {
+            if !self.exit_coord.save_all_pending {
+                break;
+            }
+            self.save_tab(tab_id, false, cx);
+        }
+    }
+
+    fn advance_pending_exit_save_all(&mut self, cx: &mut Context<Self>) {
+        if !self.exit_coord.save_all_pending {
+            return;
+        }
+        let mut any_saving = false;
+        let mut any_reloading = false;
+        for tab in &self.tabs.tabs {
+            let (_, dirty) = Self::inspect_editor_map(&self.editors, tab.id, cx);
+            let saving = tab.is_saving || tab.active_save_seq.is_some();
+            if tab.active_reload_seq.is_some() {
+                any_reloading = true;
+            }
+            if dirty && !saving {
+                self.exit_coord.save_all_pending = false;
+                self.status_notice =
+                    Some("Salida cancelada por ediciones posteriores al guardado.".into());
+                cx.notify();
+                return;
+            }
+            if saving {
+                any_saving = true;
+            }
+        }
+        if any_reloading {
+            self.exit_coord.save_all_pending = false;
+            self.status_notice =
+                Some("Salida cancelada por recarga concurrente desde disco.".into());
+            cx.notify();
+            return;
+        }
+        if !any_saving {
+            self.exit_coord.save_all_pending = false;
+            let runtime = self.runtime_snapshot();
+            let editors = &self.editors;
+            match self.exit_coord.request_exit(runtime, &self.tabs, |id| {
+                Self::inspect_editor_map(editors, id, cx)
+            }) {
+                ExitStep::QuitNow => cx.quit(),
+                ExitStep::StartPersistDrain { .. } => self.start_exit_persist_drain(cx),
+                ExitStep::KeepOpen => cx.notify(),
+            }
+        }
+    }
+
+    fn start_exit_persist_drain(&mut self, cx: &mut Context<Self>) {
+        if self.exit_coord.drain_in_flight {
+            return;
+        }
+        let Some(cb) = self.persist_state_cb.clone() else {
+            let runtime = self.runtime_snapshot();
+            let editors = &self.editors;
+            match self.exit_coord.finish_drain(
+                PersistDrainOutcome::Completed { error: None },
+                runtime,
+                &self.tabs,
+                |id| Self::inspect_editor_map(editors, id, cx),
+            ) {
+                Ok(ExitStep::QuitNow) => cx.quit(),
+                Ok(ExitStep::KeepOpen | ExitStep::StartPersistDrain { .. }) => cx.notify(),
+                Err(reason) => {
+                    self.status_notice = Some(reason.into());
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        let Some(backend) = self.backend.as_ref() else {
+            self.exit_coord.authorized_to_quit = true;
+            cx.quit();
+            return;
+        };
+
+        let ws_id = backend.workspace_id();
+        let snapshot = build_persisted_state(ws_id, self.state.theme_id, &self.tabs);
+        let seq = match self
+            .persist_queue
+            .enqueue(self.workspace_epoch, snapshot, cb)
+        {
+            Ok(seq) => seq,
+            Err(err) => {
+                self.exit_coord.prompt = Some(ExitPromptState {
+                    dirty_titles: Vec::new(),
+                    saving_tabs: Vec::new(),
+                    persist_error: Some(err.into()),
+                });
+                cx.notify();
+                return;
+            }
+        };
+        self.persist_seq = seq;
+        self.exit_coord.mark_drain_started(Some(seq));
+        self.status_notice = Some("Guardando sesión antes de salir…".into());
+        cx.notify();
+
+        let queue = self.persist_queue.clone();
+        let task =
+            cx.background_spawn(async move { queue.flush_with_timeout(Duration::from_secs(2)) });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let runtime = view.runtime_snapshot();
+                let editors = &view.editors;
+                match view
+                    .exit_coord
+                    .finish_drain(outcome, runtime, &view.tabs, |id| {
+                        Self::inspect_editor_map(editors, id, cx)
+                    }) {
+                    Ok(ExitStep::QuitNow) => cx.quit(),
+                    Ok(ExitStep::KeepOpen | ExitStep::StartPersistDrain { .. }) => cx.notify(),
+                    Err(reason) => {
+                        view.status_notice = Some(reason.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn active_editor(&self) -> Option<&Entity<EditorView>> {
@@ -253,6 +1418,14 @@ impl NexoShellView {
     }
 
     fn focus_active_zone(&self, window: &mut Window, cx: &App) {
+        if self.exit_coord.prompt.is_some() || self.switch_prompt.is_some() {
+            window.focus(&self.handles.modal);
+            return;
+        }
+        if self.palette.is_open() {
+            window.focus(&self.handles.palette);
+            return;
+        }
         if self.state.focus_zone == FocusZone::EditorArea
             && let Some(editor) = self.active_editor()
         {
@@ -263,14 +1436,20 @@ impl NexoShellView {
     }
 
     fn refresh_explorer_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
         self.explorer.loading_dir = Some(dir.clone());
-        let backend = self.backend.clone();
         let task_dir = dir.clone();
         let task = cx
             .background_spawn(async move { fetch_directory_snapshot(backend.as_ref(), &task_dir) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
                 match result {
                     Ok((entries, recoveries)) => {
                         view.explorer
@@ -287,6 +1466,27 @@ impl NexoShellView {
         .detach();
     }
 
+    fn refresh_quick_open_index(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            self.quick_open_files.clear();
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        let task = cx
+            .background_spawn(async move { collect_workspace_file_paths(backend.as_ref(), 4096) });
+        cx.spawn(async move |this, cx| {
+            let files = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
+                view.quick_open_files = files;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn mount_editor_tab(
         &mut self,
         title: String,
@@ -294,6 +1494,28 @@ impl NexoShellView {
         text: String,
         read_only_recovery: bool,
         focus_editor: bool,
+        cx: &mut Context<Self>,
+    ) -> TabId {
+        self.mount_editor_tab_internal(
+            title,
+            relative_path,
+            text,
+            read_only_recovery,
+            focus_editor,
+            true,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_editor_tab_internal(
+        &mut self,
+        title: String,
+        relative_path: Option<PathBuf>,
+        text: String,
+        read_only_recovery: bool,
+        focus_editor: bool,
+        persist: bool,
         cx: &mut Context<Self>,
     ) -> TabId {
         let (tab_id, created) =
@@ -312,6 +1534,16 @@ impl NexoShellView {
             cx.observe(&editor, move |this, ed, cx| {
                 let dirty = ed.read(cx).model.is_dirty();
                 this.tabs.set_dirty_status(tab_id, dirty);
+                if dirty && this.switch_coord.cancel_pending_save_all() {
+                    this.status_notice = Some(
+                        "Cambio de carpeta cancelado por edición posterior en un documento.".into(),
+                    );
+                }
+                if dirty && this.exit_coord.save_all_pending {
+                    this.exit_coord.save_all_pending = false;
+                    this.status_notice =
+                        Some("Salida cancelada por edición posterior en un documento.".into());
+                }
                 cx.notify();
             })
             .detach();
@@ -319,6 +1551,9 @@ impl NexoShellView {
         }
         if focus_editor {
             self.state.focus_zone = FocusZone::EditorArea;
+        }
+        if persist {
+            self.schedule_persist_state(cx);
         }
         cx.notify();
         tab_id
@@ -336,19 +1571,29 @@ impl NexoShellView {
             if focus_editor {
                 self.state.focus_zone = FocusZone::EditorArea;
             }
+            self.schedule_persist_state(cx);
             cx.notify();
             return;
         }
 
+        let Some(backend) = self.backend.clone() else {
+            self.status_notice = Some("Abre primero una carpeta de workspace (Ctrl+O).".into());
+            cx.notify();
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+
         let Some(open_seq) = self.tabs.begin_open(&rel) else {
             return;
         };
-        let backend = self.backend.clone();
         let req_path = rel.clone();
         let task = cx.background_spawn(async move { backend.read(&req_path) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
                 match result {
                     Ok(opened) => {
                         if !view.tabs.finish_open(&rel, open_seq) {
@@ -383,6 +1628,13 @@ impl NexoShellView {
     }
 
     fn save_tab(&mut self, tab_id: TabId, close_after: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            self.status_notice = Some("No hay workspace abierto.".into());
+            cx.notify();
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+
         let Some(editor) = self.editors.get(&tab_id).cloned() else {
             return;
         };
@@ -391,6 +1643,8 @@ impl NexoShellView {
         }) {
             Ok(req) => req,
             Err(msg) => {
+                self.switch_coord.cancel_pending_save_all();
+                self.exit_coord.save_all_pending = false;
                 self.status_notice = Some(msg.into());
                 cx.notify();
                 return;
@@ -403,7 +1657,6 @@ impl NexoShellView {
         ));
         cx.notify();
 
-        let backend = self.backend.clone();
         let save_path = req.relative_path.clone();
         let baseline = req.baseline_text.clone();
         let sent_text = req.sent_text.clone();
@@ -412,6 +1665,9 @@ impl NexoShellView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
                 let effect = if let Some(ed_entity) = view.editors.get(&req.tab_id).cloned() {
                     ed_entity.update(cx, |ed, cx| {
                         let eff = view.tabs.complete_save(&req, result, Some(&mut ed.model));
@@ -437,11 +1693,17 @@ impl NexoShellView {
                         view.refresh_explorer_dir(parent, cx);
                         if close_tab {
                             view.force_close_tab(req.tab_id, cx);
+                            view.advance_pending_workspace_switch(cx);
+                            view.advance_pending_exit_save_all(cx);
                             return;
                         }
+                        view.advance_pending_workspace_switch(cx);
+                        view.advance_pending_exit_save_all(cx);
                     }
                     SaveCompletionEffect::SavedWithSubsequentEdits { recovery } => {
                         let rec_display = normalize_rel_display(&recovery);
+                        view.switch_coord.cancel_pending_save_all();
+                        view.exit_coord.save_all_pending = false;
                         view.status_notice = Some(format!(
                             "Guardada rev {}; hay cambios posteriores sin guardar · respaldo: {rec_display}",
                             req.expected_revision.0
@@ -454,6 +1716,8 @@ impl NexoShellView {
                         view.refresh_explorer_dir(parent, cx);
                     }
                     SaveCompletionEffect::Failed { cause, recovery } => {
+                        view.switch_coord.cancel_pending_save_all();
+                        view.exit_coord.save_all_pending = false;
                         let has_recovery = recovery.is_some();
                         view.status_notice = Some(match recovery {
                             Some(rec) => format!(
@@ -479,6 +1743,11 @@ impl NexoShellView {
     }
 
     fn reload_tab_from_disk(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+
         let Some(editor) = self.editors.get(&tab_id).cloned() else {
             return;
         };
@@ -490,12 +1759,14 @@ impl NexoShellView {
                 return;
             }
         };
-        let backend = self.backend.clone();
         let req_path = req.relative_path.clone();
         let task = cx.background_spawn(async move { backend.read(&req_path) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
                 let effect = if let Some(ed_entity) = view.editors.get(&req.tab_id).cloned() {
                     ed_entity.update(cx, |ed, cx| {
                         let eff = view.tabs.complete_reload(&req, result, Some(&mut ed.model));
@@ -535,6 +1806,7 @@ impl NexoShellView {
             .is_some_and(|ed| ed.read(cx).model.is_dirty());
         if self.tabs.request_close(tab_id, dirty) {
             self.editors.remove(&tab_id);
+            self.schedule_persist_state(cx);
         }
         cx.notify();
     }
@@ -545,6 +1817,7 @@ impl NexoShellView {
         }
         self.tabs.force_close(tab_id);
         self.editors.remove(&tab_id);
+        self.schedule_persist_state(cx);
         cx.notify();
     }
 
@@ -556,6 +1829,7 @@ impl NexoShellView {
             .filter(|t| t.id != keep_id)
             .map(|t| t.id)
             .collect();
+        let mut closed_any = false;
         for id in others {
             let dirty = self
                 .editors
@@ -565,10 +1839,322 @@ impl NexoShellView {
             if !dirty && !saving {
                 self.tabs.force_close(id);
                 self.editors.remove(&id);
+                closed_any = true;
             } else {
                 self.tabs.request_close(id, dirty);
                 break;
             }
+        }
+        if closed_any {
+            self.schedule_persist_state(cx);
+        }
+        cx.notify();
+    }
+
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.palette.close();
+        if self.open_workspace_cb.is_none() {
+            self.status_notice = Some(
+                "Modo demostración: ejecuta el binario de producción para abrir carpetas reales."
+                    .into(),
+            );
+            self.focus_active_zone(window, cx);
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Abrir carpeta de workspace".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.request_switch_workspace(chosen, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn inspect_editor_map(
+        editors: &HashMap<TabId, Entity<EditorView>>,
+        tab_id: TabId,
+        cx: &App,
+    ) -> (Revision, bool) {
+        editors
+            .get(&tab_id)
+            .map(|ed| {
+                let model = &ed.read(cx).model;
+                (model.revision(), model.is_dirty())
+            })
+            .unwrap_or((Revision(0), false))
+    }
+
+    fn request_switch_workspace(&mut self, target_dir: PathBuf, cx: &mut Context<Self>) {
+        let (dirty_titles, _dirty_ids, saving_ids) = collect_unsaved_for_switch(&self.tabs, |id| {
+            self.editors
+                .get(&id)
+                .is_some_and(|ed| ed.read(cx).model.is_dirty())
+        });
+        if !dirty_titles.is_empty() || !saving_ids.is_empty() {
+            self.switch_prompt = Some(WorkspaceSwitchPrompt {
+                target_dir,
+                dirty_titles,
+                saving_tabs: saving_ids,
+            });
+            cx.notify();
+            return;
+        }
+        self.begin_load_workspace(target_dir, false, cx);
+    }
+
+    fn begin_save_all_and_switch(&mut self, target_dir: PathBuf, cx: &mut Context<Self>) {
+        self.switch_prompt = None;
+        let (_dirty_titles, dirty_ids, saving_ids) = collect_unsaved_for_switch(&self.tabs, |id| {
+            self.editors
+                .get(&id)
+                .is_some_and(|ed| ed.read(cx).model.is_dirty())
+        });
+        if !saving_ids.is_empty() || self.tabs.tabs.iter().any(|t| t.active_reload_seq.is_some()) {
+            self.status_notice = Some(
+                "Hay operaciones de disco en curso; espera a que finalicen antes de cambiar."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if dirty_ids.is_empty() {
+            self.begin_load_workspace(target_dir, false, cx);
+            return;
+        }
+        self.switch_coord.begin_save_all(target_dir);
+        for tab_id in dirty_ids {
+            if self.switch_coord.pending_save_all_target.is_none() {
+                break;
+            }
+            self.save_tab(tab_id, false, cx);
+        }
+    }
+
+    fn advance_pending_workspace_switch(&mut self, cx: &mut Context<Self>) {
+        let editors = &self.editors;
+        let res = self
+            .switch_coord
+            .evaluate_save_all_progress(&self.tabs, |id| Self::inspect_editor_map(editors, id, cx));
+        match res {
+            Ok(Some(target)) => self.begin_load_workspace(target, false, cx),
+            Ok(None) => {}
+            Err(reason) => {
+                self.status_notice = Some(reason.into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn begin_load_workspace(
+        &mut self,
+        target_dir: PathBuf,
+        discard_authorized: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cb) = self.open_workspace_cb.clone() else {
+            self.status_notice = Some("No hay adaptador de sistema de archivos conectado.".into());
+            cx.notify();
+            return;
+        };
+        self.switch_prompt = None;
+        let runtime = self.runtime_snapshot();
+        let editors = &self.editors;
+        let seq = self.switch_coord.start_open(
+            target_dir.clone(),
+            runtime,
+            discard_authorized,
+            &self.tabs,
+            |id| Self::inspect_editor_map(editors, id, cx),
+        );
+        self.status_notice = Some(format!("Abriendo carpeta {}…", target_dir.display()));
+        cx.notify();
+
+        let queue = self.persist_queue.clone();
+        let task = cx.background_spawn(async move {
+            match queue.flush_with_timeout(Duration::from_secs(2)) {
+                PersistDrainOutcome::Completed { .. } => cb(&target_dir),
+                PersistDrainOutcome::TimedOut => {
+                    Err("Tiempo de espera agotado al drenar la sesión previa.".into())
+                }
+                PersistDrainOutcome::WorkerStopped => {
+                    Err("El escritor de sesión se detuvo antes de abrir la carpeta.".into())
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let runtime = view.runtime_snapshot();
+                let editors = &view.editors;
+                let Some((checked_target, validation)) =
+                    view.switch_coord
+                        .finish_open(seq, runtime, &view.tabs, |id| {
+                            Self::inspect_editor_map(editors, id, cx)
+                        })
+                else {
+                    return;
+                };
+                match result {
+                    Ok(loaded) => match validation {
+                        SwitchValidationResult::Valid => view.apply_loaded_workspace(loaded, cx),
+                        SwitchValidationResult::Invalidated { reason } => {
+                            view.status_notice = Some(reason.into());
+                            let (dirty_titles, _dirty_ids, saving_ids) =
+                                collect_unsaved_for_switch(&view.tabs, |id| {
+                                    view.editors
+                                        .get(&id)
+                                        .is_some_and(|ed| ed.read(cx).model.is_dirty())
+                                });
+                            if !dirty_titles.is_empty() || !saving_ids.is_empty() {
+                                view.switch_prompt = Some(WorkspaceSwitchPrompt {
+                                    target_dir: checked_target,
+                                    dirty_titles,
+                                    saving_tabs: saving_ids,
+                                });
+                            }
+                            cx.notify();
+                        }
+                    },
+                    Err(err) => {
+                        view.status_notice = Some(format!("No se pudo abrir la carpeta: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_loaded_workspace(&mut self, loaded: LoadedWorkspaceLaunch, cx: &mut Context<Self>) {
+        self.workspace_epoch += 1;
+        let ws_name = loaded.backend.workspace_name().to_string();
+        let ws_id = loaded.backend.workspace_id();
+        self.backend = Some(loaded.backend);
+        self.persist_state_cb = loaded.on_persist_state;
+        self.tabs = TabManager::new();
+        self.editors.clear();
+        self.context_menu = None;
+        self.switch_prompt = None;
+        self.switch_coord.cancel_pending_save_all();
+        self.palette.close();
+        self.quick_open_files.clear();
+        self.explorer = ExplorerState::new(ws_name.clone());
+        self.status_notice = Some(format!("Workspace activo: {ws_name} (id={})", ws_id.0));
+
+        self.apply_restored_state(&loaded.restored, true, cx);
+        self.refresh_explorer_dir(PathBuf::new(), cx);
+        self.refresh_quick_open_index(cx);
+        log::info!(
+            target: "nexo_shell",
+            "workspace_switched id={} epoch={} name={}",
+            ws_id.0,
+            self.workspace_epoch,
+            ws_name
+        );
+        cx.notify();
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.palette.open(mode);
+        if mode == PaletteMode::QuickOpen
+            && self.backend.is_some()
+            && self.quick_open_files.is_empty()
+        {
+            self.refresh_quick_open_index(cx);
+        }
+        window.focus(&self.handles.palette);
+        cx.notify();
+    }
+
+    fn execute_command(&mut self, cmd: IdeCommandId, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette.close();
+        match cmd {
+            IdeCommandId::OpenFolder => {
+                self.open_folder_dialog(window, cx);
+                return;
+            }
+            IdeCommandId::SaveActiveFile => {
+                if let Some(id) = self.tabs.active {
+                    self.save_tab(id, false, cx);
+                } else {
+                    self.status_notice = Some("No hay documento activo para guardar.".into());
+                }
+            }
+            IdeCommandId::CloseActiveTab => {
+                if let Some(id) = self.tabs.active {
+                    self.request_close_tab(id, cx);
+                }
+            }
+            IdeCommandId::ReloadActiveFile => {
+                if let Some(id) = self.tabs.active {
+                    self.reload_tab_from_disk(id, cx);
+                }
+            }
+            IdeCommandId::QuickOpen => {
+                self.open_palette(PaletteMode::QuickOpen, window, cx);
+                return;
+            }
+            IdeCommandId::RefreshExplorer => {
+                self.refresh_explorer_dir(PathBuf::new(), cx);
+                self.refresh_quick_open_index(cx);
+            }
+            IdeCommandId::ToggleRecoveryList => {
+                self.explorer.show_recovery = !self.explorer.show_recovery;
+                self.state.active_sidebar = SidebarView::Explorer;
+                self.state.user_primary_open = true;
+            }
+            IdeCommandId::TogglePrimarySidebar => self.state.toggle_primary_sidebar(),
+            IdeCommandId::ToggleBottomPanel => self.state.toggle_bottom_panel(),
+            IdeCommandId::ToggleSecondarySidebar => self.state.toggle_secondary_sidebar(),
+            IdeCommandId::FocusNextZone => {
+                self.state.cycle_focus(true);
+            }
+            IdeCommandId::NextDocumentTab => {
+                if self.tabs.cycle_tab(true).is_some() {
+                    self.schedule_persist_state(cx);
+                }
+            }
+            IdeCommandId::PrevDocumentTab => {
+                if self.tabs.cycle_tab(false).is_some() {
+                    self.schedule_persist_state(cx);
+                }
+            }
+            IdeCommandId::CycleTheme => self.cycle_theme(cx),
+            IdeCommandId::SetTheme(theme_id) => self.apply_theme_id(theme_id, true, cx),
+            IdeCommandId::NextConflictTab => self.focus_next_alert_tab(window, cx),
+        }
+        self.focus_active_zone(window, cx);
+        cx.notify();
+    }
+
+    fn focus_next_alert_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(alert_id) = self.tabs.tabs.iter().find_map(|tab| {
+            matches!(
+                tab.sync_state,
+                DocumentSyncState::ExternalConflict { .. } | DocumentSyncState::SaveFailed { .. }
+            )
+            .then_some(tab.id)
+        }) {
+            self.tabs.activate(alert_id);
+            self.state.focus_zone = FocusZone::EditorArea;
+            self.schedule_persist_state(cx);
+            self.focus_active_zone(window, cx);
+        } else {
+            self.status_notice = Some("Sin conflictos ni errores de guardado pendientes.".into());
         }
         cx.notify();
     }
@@ -647,6 +2233,29 @@ impl NexoShellView {
         self.cycle_theme(cx);
     }
 
+    fn on_open_folder(&mut self, _: &OpenFolder, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_folder_dialog(w, cx);
+    }
+
+    fn on_open_quick_open(&mut self, _: &OpenQuickOpen, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::QuickOpen, w, cx);
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::CommandPalette, w, cx);
+    }
+
+    fn on_reload_active(&mut self, _: &ReloadActiveFile, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.active {
+            self.reload_tab_from_disk(id, cx);
+        }
+    }
+
     fn on_save_active(&mut self, _: &SaveActiveFile, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.tabs.active {
             self.save_tab(id, false, cx);
@@ -661,6 +2270,7 @@ impl NexoShellView {
 
     fn on_next_doc_tab(&mut self, _: &NextDocumentTab, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.cycle_tab(true).is_some() {
+            self.schedule_persist_state(cx);
             self.focus_active_zone(w, cx);
             cx.notify();
         }
@@ -668,6 +2278,7 @@ impl NexoShellView {
 
     fn on_prev_doc_tab(&mut self, _: &PrevDocumentTab, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.cycle_tab(false).is_some() {
+            self.schedule_persist_state(cx);
             self.focus_active_zone(w, cx);
             cx.notify();
         }
@@ -675,11 +2286,22 @@ impl NexoShellView {
 
     fn on_escape_overlay(&mut self, _: &EscapeOverlay, w: &mut Window, cx: &mut Context<Self>) {
         let mut closed = false;
+        if self.palette.is_open() {
+            self.palette.close();
+            closed = true;
+        }
         if self.context_menu.take().is_some() {
             closed = true;
         }
         if self.tabs.close_prompt.is_some() {
             self.tabs.cancel_close_prompt();
+            closed = true;
+        }
+        if self.switch_prompt.take().is_some() {
+            closed = true;
+        }
+        if self.exit_coord.prompt.take().is_some() {
+            self.exit_coord.save_all_pending = false;
             closed = true;
         }
         if closed {
@@ -779,15 +2401,7 @@ impl NexoShellView {
     }
 
     fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.state.theme_id = self.state.theme_id.next();
-        self.theme = Theme::builtin(self.state.theme_id);
-        let next_theme = self.theme.clone();
-        for editor in self.editors.values() {
-            let cloned = next_theme.clone();
-            editor.update(cx, |ed, cx| ed.set_theme(cloned, cx));
-        }
-        log::info!(target: "nexo_shell", "theme_changed id={}", self.theme.id);
-        cx.notify();
+        self.apply_theme_id(self.state.theme_id.next(), true, cx);
     }
 
     fn on_splitter_down(
@@ -895,6 +2509,7 @@ impl NexoShellView {
                     .child(div().text_color(t.fg_primary.to_gpui()).child("Nexo IDE"))
                     .child(
                         div()
+                            .id("title-workspace-btn")
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -903,7 +2518,59 @@ impl NexoShellView {
                             .border_color(t.border_subtle.to_gpui())
                             .text_size(px(11.))
                             .text_color(t.fg_secondary.to_gpui())
-                            .child("Local"),
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                    this.open_folder_dialog(w, cx);
+                                }),
+                            )
+                            .child(SharedString::from(
+                                self.workspace_display_name().to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("title-quick-open-btn")
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_canvas.to_gpui())
+                            .border_1()
+                            .border_color(t.border_subtle.to_gpui())
+                            .text_size(px(11.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                    this.open_palette(PaletteMode::QuickOpen, w, cx);
+                                }),
+                            )
+                            .child("Buscar archivo (Ctrl+P)"),
+                    )
+                    .child(
+                        div()
+                            .id("title-cmd-palette-btn")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.bg_subtle.to_gpui())
+                            .border_1()
+                            .border_color(t.border_subtle.to_gpui())
+                            .text_size(px(11.))
+                            .text_color(t.fg_secondary.to_gpui())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                    this.open_palette(PaletteMode::CommandPalette, w, cx);
+                                }),
+                            )
+                            .child("Comandos (F1)"),
                     ),
             )
             .child(
@@ -1140,8 +2807,15 @@ impl NexoShellView {
                     "icons/refresh.svg",
                     false,
                     cx.listener(|this, _: &MouseUpEvent, w, cx| {
-                        this.refresh_explorer_dir(PathBuf::new(), cx);
-                        this.refresh_explorer_dir(PathBuf::from("src"), cx);
+                        let dirs = this.explorer.loaded_dirs();
+                        if dirs.is_empty() {
+                            this.refresh_explorer_dir(PathBuf::new(), cx);
+                        } else {
+                            for dir in dirs {
+                                this.refresh_explorer_dir(dir, cx);
+                            }
+                        }
+                        this.refresh_quick_open_index(cx);
                         this.focus_active_zone(w, cx);
                         cx.notify();
                     }),
@@ -1239,6 +2913,30 @@ impl NexoShellView {
 
     fn render_explorer_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme.tokens;
+        if self.backend.is_none() {
+            return div()
+                .flex_1()
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.fg_secondary.to_gpui())
+                        .child("No hay ninguna carpeta abierta todavía."),
+                )
+                .child(self.render_small_button(
+                    "explorer-open-folder",
+                    "Abrir carpeta… (Ctrl+O)",
+                    true,
+                    false,
+                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                        this.open_folder_dialog(w, cx);
+                    }),
+                ))
+                .into_any_element();
+        }
         let rows = self.explorer.visible_rows.clone();
         let selected = self.explorer.selected_path.clone();
         let recoveries = self.explorer.recovery_items.clone();
@@ -1585,6 +3283,7 @@ impl NexoShellView {
                             this.context_menu = None;
                             this.tabs.activate(tab_id_click);
                             this.state.focus_zone = FocusZone::EditorArea;
+                            this.schedule_persist_state(cx);
                             this.focus_active_zone(w, cx);
                             cx.notify();
                         }),
@@ -1740,6 +3439,55 @@ impl NexoShellView {
                 .w_full()
                 .child(editor)
                 .into_any_element(),
+            None if self.backend.is_none() => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .text_size(px(13.))
+                .text_color(t.fg_secondary.to_gpui())
+                .child("Abre una carpeta local para explorar y editar proyectos reales.")
+                .when_some(self.empty_workspace_notice.clone(), |col, notice| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(4.))
+                            .bg(t.bg_subtle.to_gpui())
+                            .border_1()
+                            .border_color(t.border_subtle.to_gpui())
+                            .text_size(px(11.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .child(SharedString::from(notice)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(self.render_small_button(
+                            "welcome-open-folder",
+                            "Abrir carpeta… (Ctrl+O)",
+                            true,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                this.open_folder_dialog(w, cx);
+                            }),
+                        ))
+                        .child(self.render_small_button(
+                            "welcome-cmd-palette",
+                            "Paleta de comandos (F1)",
+                            false,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                this.open_palette(PaletteMode::CommandPalette, w, cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
             None => div()
                 .flex_1()
                 .flex()
@@ -1749,16 +3497,31 @@ impl NexoShellView {
                 .gap(px(10.))
                 .text_size(px(13.))
                 .text_color(t.fg_secondary.to_gpui())
-                .child("Selecciona un archivo en el explorador para abrirlo.")
-                .child(self.render_small_button(
-                    "reopen-readme",
-                    "Abrir README.md",
-                    true,
-                    false,
-                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                        this.open_workspace_file(PathBuf::from("README.md"), false, true, cx);
-                    }),
-                ))
+                .child("Selecciona un archivo en el explorador o usa Quick Open (Ctrl+P).")
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(self.render_small_button(
+                            "empty-quick-open",
+                            "Quick Open (Ctrl+P)",
+                            true,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                this.open_palette(PaletteMode::QuickOpen, w, cx);
+                            }),
+                        ))
+                        .child(self.render_small_button(
+                            "empty-open-folder",
+                            "Cambiar carpeta… (Ctrl+O)",
+                            false,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                this.open_folder_dialog(w, cx);
+                            }),
+                        )),
+                )
                 .into_any_element(),
         };
 
@@ -2247,6 +4010,20 @@ impl NexoShellView {
             None => (1, 1, "LF", "Sin archivo"),
         };
 
+        let alert_count = self
+            .tabs
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(
+                    tab.sync_state,
+                    DocumentSyncState::ExternalConflict { .. }
+                        | DocumentSyncState::SaveFailed { .. }
+                )
+            })
+            .count();
+        let workspace_label = self.workspace_display_name().to_string();
+
         div()
             .id("status-bar")
             .track_focus(&self.handles.status)
@@ -2282,14 +4059,44 @@ impl NexoShellView {
                     .gap(px(12.))
                     .child(
                         div()
+                            .id("status-workspace-pill")
                             .px(px(6.))
                             .py(px(1.))
                             .rounded(px(3.))
                             .bg(t.accent_primary.to_gpui())
                             .text_color(t.fg_inverse.to_gpui())
-                            .child("Local"),
+                            .cursor_pointer()
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    this.open_folder_dialog(w, cx);
+                                }),
+                            )
+                            .child(SharedString::from(workspace_label)),
                     )
-                    .child("0 errores · 0 adv.")
+                    .child(
+                        div()
+                            .id("status-alerts-pill")
+                            .cursor_pointer()
+                            .text_color(if alert_count > 0 {
+                                t.status_danger.to_gpui()
+                            } else {
+                                t.fg_secondary.to_gpui()
+                            })
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_next_alert_tab(w, cx);
+                                }),
+                            )
+                            .child(if alert_count == 0 {
+                                SharedString::from("0 conflictos · 0 errores")
+                            } else {
+                                SharedString::from(format!("{alert_count} conflicto(s)/error"))
+                            }),
+                    )
                     .child(format!("Foco: {}", self.state.focus_zone.label()))
                     .when_some(self.status_notice.clone(), |bar, notice| {
                         bar.child(
@@ -2310,7 +4117,20 @@ impl NexoShellView {
                     .child("UTF-8")
                     .child(dirty_label)
                     .child(format!("DPI {:.0}%", scale * 100.0))
-                    .child(SharedString::from(self.theme.name.clone())),
+                    .child(
+                        div()
+                            .id("status-theme-pill")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(t.fg_primary.to_gpui()))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cycle_theme(cx);
+                                }),
+                            )
+                            .child(SharedString::from(self.theme.name.clone())),
+                    ),
             )
     }
 
@@ -2466,6 +4286,660 @@ impl NexoShellView {
                         .top(menu.position.y)
                         .child(list),
                 ))
+                .into_any_element(),
+        )
+    }
+
+    fn current_palette_entries(&self) -> Vec<PaletteEntry> {
+        let open_paths: Vec<PathBuf> = self
+            .tabs
+            .tabs
+            .iter()
+            .filter_map(|t| t.relative_path.clone())
+            .collect();
+        self.palette
+            .filtered_entries(&self.quick_open_files, &open_paths, self.backend.is_some())
+    }
+
+    fn activate_palette_entry(
+        &mut self,
+        entry: PaletteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            PaletteEntry::File { relative_path, .. } => {
+                self.palette.close();
+                let ro = path_is_inside_recovery(&relative_path);
+                self.open_workspace_file(relative_path, ro, true, cx);
+                self.focus_active_zone(window, cx);
+            }
+            PaletteEntry::Command { spec } => {
+                self.execute_command(spec.id, window, cx);
+            }
+        }
+    }
+
+    fn on_palette_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette.is_open() {
+            return;
+        }
+        let entries = self.current_palette_entries();
+        let total = entries.len();
+        let mods = ev.keystroke.modifiers;
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                self.palette.close();
+                self.focus_active_zone(window, cx);
+                cx.notify();
+            }
+            "up" => {
+                cx.stop_propagation();
+                self.palette.move_selection(-1, total);
+                cx.notify();
+            }
+            "down" => {
+                cx.stop_propagation();
+                self.palette.move_selection(1, total);
+                cx.notify();
+            }
+            "pageup" => {
+                cx.stop_propagation();
+                self.palette.move_selection(-8, total);
+                cx.notify();
+            }
+            "pagedown" => {
+                cx.stop_propagation();
+                self.palette.move_selection(8, total);
+                cx.notify();
+            }
+            "enter" => {
+                cx.stop_propagation();
+                let idx = self.palette.selected.min(total.saturating_sub(1));
+                if let Some(entry) = entries.into_iter().nth(idx) {
+                    self.activate_palette_entry(entry, window, cx);
+                }
+            }
+            "backspace" => {
+                cx.stop_propagation();
+                self.palette.backspace();
+                cx.notify();
+            }
+            "v" if mods.control && !mods.alt && !mods.platform => {
+                cx.stop_propagation();
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.palette.push_str(&clean);
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {
+                if !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && let Some(ch) = &ev.keystroke.key_char
+                    && !ch.is_empty()
+                    && !ch.chars().any(char::is_control)
+                {
+                    cx.stop_propagation();
+                    self.palette.push_str(ch);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn render_palette_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.palette.is_open() {
+            return None;
+        }
+        let t = &self.theme.tokens;
+        let entries = self.current_palette_entries();
+        let selected_idx = self.palette.selected.min(entries.len().saturating_sub(1));
+        let is_cmd = self.palette.mode == PaletteMode::CommandPalette;
+        let placeholder = if is_cmd {
+            "Escribe un comando para ejecutar…"
+        } else {
+            "Escribe parte de la ruta del archivo (> para comandos)…"
+        };
+        let mode_badge = if is_cmd {
+            "Comandos · Ctrl+Shift+P / F1"
+        } else {
+            "Quick Open · Ctrl+P"
+        };
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .max_h(px(340.))
+            .overflow_hidden()
+            .py(px(4.));
+
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(t.fg_muted.to_gpui())
+                    .child(if !is_cmd && self.backend.is_none() {
+                        "Abre una carpeta de workspace (Ctrl+O) para listar archivos."
+                    } else {
+                        "Sin coincidencias para el filtro actual."
+                    }),
+            );
+        } else {
+            for (ix, entry) in entries.into_iter().take(12).enumerate() {
+                let is_sel = ix == selected_idx;
+                let entry_click = entry.clone();
+                let (icon_path, title, subtitle, shortcut, icon_color) = match entry {
+                    PaletteEntry::File {
+                        display_name,
+                        display_path,
+                        is_open,
+                        ..
+                    } => (
+                        icon_for_filename(&display_name),
+                        display_name,
+                        if is_open {
+                            format!("{display_path} · abierto")
+                        } else {
+                            display_path
+                        },
+                        String::new(),
+                        if is_open {
+                            t.accent_primary.to_gpui()
+                        } else {
+                            t.fg_secondary.to_gpui()
+                        },
+                    ),
+                    PaletteEntry::Command { spec } => (
+                        "icons/nexo-mark.svg",
+                        format!("{}: {}", spec.category, spec.label),
+                        String::new(),
+                        spec.shortcut.to_string(),
+                        t.accent_primary.to_gpui(),
+                    ),
+                };
+
+                list = list.child(
+                    div()
+                        .id(("palette-row", ix))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            t.bg_selection.to_gpui()
+                        } else {
+                            t.bg_elevated.to_gpui()
+                        })
+                        .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                                cx.stop_propagation();
+                                this.activate_palette_entry(entry_click.clone(), w, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w(px(0.))
+                                .child(svg().path(icon_path).size(px(14.)).text_color(icon_color))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.fg_primary.to_gpui())
+                                        .child(SharedString::from(title)),
+                                )
+                                .when(!subtitle.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(t.fg_muted.to_gpui())
+                                            .child(SharedString::from(subtitle)),
+                                    )
+                                }),
+                        )
+                        .when(!shortcut.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(t.bg_subtle.to_gpui())
+                                    .border_1()
+                                    .border_color(t.border_subtle.to_gpui())
+                                    .text_size(px(10.))
+                                    .text_color(t.fg_secondary.to_gpui())
+                                    .child(SharedString::from(shortcut)),
+                            )
+                        }),
+                );
+            }
+        }
+
+        Some(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(t.bg_scrim.to_gpui())
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(52.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, w, cx| {
+                        this.palette.close();
+                        this.focus_active_zone(w, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("palette-card")
+                        .key_context("NexoPalette")
+                        .track_focus(&self.handles.palette)
+                        .w(px(560.))
+                        .max_w_full()
+                        .rounded(px(8.))
+                        .bg(t.bg_elevated.to_gpui())
+                        .border_1()
+                        .border_color(t.border_focus.to_gpui())
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_key_down(cx.listener(Self::on_palette_key_down))
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .border_b_1()
+                                .border_color(t.border_subtle.to_gpui())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when(is_cmd, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .text_color(t.accent_primary.to_gpui())
+                                                    .child(">"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .text_color(if self.palette.query.is_empty() {
+                                                    t.fg_muted.to_gpui()
+                                                } else {
+                                                    t.fg_primary.to_gpui()
+                                                })
+                                                .child(if self.palette.query.is_empty() {
+                                                    SharedString::from(placeholder)
+                                                } else {
+                                                    SharedString::from(format!(
+                                                        "{}|",
+                                                        self.palette.query
+                                                    ))
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(t.bg_subtle.to_gpui())
+                                        .text_size(px(10.))
+                                        .text_color(t.fg_muted.to_gpui())
+                                        .child(mode_badge),
+                                ),
+                        )
+                        .child(list),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_switch_prompt_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.switch_prompt.clone()?;
+        let t = &self.theme.tokens;
+        let has_saving = !prompt.saving_tabs.is_empty();
+        let target_discard = prompt.target_dir.clone();
+        let target_save = prompt.target_dir.clone();
+        let count = prompt.dirty_titles.len();
+        let preview_names = prompt.dirty_titles.join(", ");
+
+        Some(
+            div()
+                .id("switch-workspace-modal")
+                .absolute()
+                .inset_0()
+                .bg(t.bg_scrim.to_gpui())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(460.))
+                        .max_w_full()
+                        .p(px(16.))
+                        .rounded(px(8.))
+                        .bg(t.bg_elevated.to_gpui())
+                        .border_1()
+                        .border_color(t.border_strong.to_gpui())
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path("icons/warning.svg")
+                                        .size(px(18.))
+                                        .text_color(t.status_warning.to_gpui()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(t.fg_primary.to_gpui())
+                                        .child(format!(
+                                            "Cambiar de carpeta con {count} documento(s) sin guardar"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.fg_secondary.to_gpui())
+                                .child(if has_saving {
+                                    "Hay operaciones de guardado en curso. Espera a que terminen o descarta antes de cambiar de workspace.".to_string()
+                                } else {
+                                    format!(
+                                        "Pendientes en el workspace actual: {preview_names}. Destino: {}",
+                                        prompt.target_dir.display()
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(self.render_small_button(
+                                    "switch-cancel",
+                                    "Cancelar",
+                                    false,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                        this.switch_prompt = None;
+                                        this.focus_active_zone(w, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_small_button(
+                                    "switch-discard",
+                                    "Descartar y abrir",
+                                    false,
+                                    true,
+                                    cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                        this.begin_load_workspace(
+                                            target_discard.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .when(!has_saving, |row| {
+                                    row.child(self.render_small_button(
+                                        "switch-save-all",
+                                        "Guardar todo y abrir",
+                                        true,
+                                        false,
+                                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                            this.begin_save_all_and_switch(target_save.clone(), cx);
+                                        }),
+                                    ))
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_exit_prompt_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.exit_coord.prompt.clone()?;
+        let t = &self.theme.tokens;
+        let is_persist_err = prompt.persist_error.is_some();
+        let has_saving = !prompt.saving_tabs.is_empty();
+        let count = prompt.dirty_titles.len();
+        let preview_names = prompt.dirty_titles.join(", ");
+
+        Some(
+            div()
+                .id("exit-guard-modal")
+                .key_context("NexoModal")
+                .track_focus(&self.handles.modal)
+                .absolute()
+                .inset_0()
+                .bg(t.bg_scrim.to_gpui())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.exit_coord.prompt = None;
+                        this.exit_coord.save_all_pending = false;
+                        this.focus_active_zone(w, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(460.))
+                        .max_w_full()
+                        .p(px(16.))
+                        .rounded(px(8.))
+                        .bg(t.bg_elevated.to_gpui())
+                        .border_1()
+                        .border_color(t.border_strong.to_gpui())
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path("icons/warning.svg")
+                                        .size(px(18.))
+                                        .text_color(if is_persist_err {
+                                            t.status_danger.to_gpui()
+                                        } else {
+                                            t.status_warning.to_gpui()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(t.fg_primary.to_gpui())
+                                        .child(if is_persist_err {
+                                            "No se pudo persistir la sesión antes de salir"
+                                                .to_string()
+                                        } else {
+                                            format!(
+                                                "Salir de Nexo IDE con {count} documento(s) pendientes"
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.fg_secondary.to_gpui())
+                                .child(if let Some(err) = prompt.persist_error {
+                                    err
+                                } else if has_saving {
+                                    "Hay guardados en curso. Espera a que terminen o descarta antes de cerrar.".to_string()
+                                } else {
+                                    format!("Modificaciones sin guardar: {preview_names}.")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(self.render_small_button(
+                                    "exit-cancel",
+                                    "Cancelar",
+                                    false,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                        this.exit_coord.prompt = None;
+                                        this.exit_coord.save_all_pending = false;
+                                        this.focus_active_zone(w, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when(is_persist_err, |row| {
+                                    row.child(self.render_small_button(
+                                        "exit-force-quit",
+                                        "Salir sin guardar sesión",
+                                        false,
+                                        true,
+                                        cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                            let runtime = this.runtime_snapshot();
+                                            let editors = &this.editors;
+                                            match this.exit_coord.exit_without_saving_session(
+                                                runtime,
+                                                &this.tabs,
+                                                |id| Self::inspect_editor_map(editors, id, cx),
+                                            ) {
+                                                Ok(ExitStep::QuitNow) => cx.quit(),
+                                                Ok(_) => cx.notify(),
+                                                Err(reason) => {
+                                                    this.status_notice = Some(reason.into());
+                                                    this.focus_active_zone(w, cx);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }),
+                                    ))
+                                    .child(self.render_small_button(
+                                        "exit-retry-persist",
+                                        "Reintentar y salir",
+                                        true,
+                                        false,
+                                        cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                            let runtime = this.runtime_snapshot();
+                                            let editors = &this.editors;
+                                            match this.exit_coord.retry_persist_and_exit(
+                                                runtime,
+                                                &this.tabs,
+                                                |id| Self::inspect_editor_map(editors, id, cx),
+                                            ) {
+                                                Ok(ExitStep::StartPersistDrain { .. }) => {
+                                                    this.start_exit_persist_drain(cx);
+                                                }
+                                                Ok(ExitStep::QuitNow) => cx.quit(),
+                                                Ok(ExitStep::KeepOpen) => cx.notify(),
+                                                Err(reason) => {
+                                                    this.status_notice = Some(reason.into());
+                                                    this.focus_active_zone(w, cx);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }),
+                                    ))
+                                })
+                                .when(!is_persist_err, |row| {
+                                    row.child(self.render_small_button(
+                                        "exit-discard",
+                                        "Descartar y salir",
+                                        false,
+                                        true,
+                                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                            let runtime = this.runtime_snapshot();
+                                            let editors = &this.editors;
+                                            let _ = this.exit_coord.authorize_discard_and_exit(
+                                                runtime,
+                                                &this.tabs,
+                                                |id| Self::inspect_editor_map(editors, id, cx),
+                                            );
+                                            this.start_exit_persist_drain(cx);
+                                        }),
+                                    ))
+                                    .when(!has_saving, |r| {
+                                        r.child(self.render_small_button(
+                                            "exit-save-all",
+                                            "Guardar todo y salir",
+                                            true,
+                                            false,
+                                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                                this.begin_save_all_and_exit(cx);
+                                            }),
+                                        ))
+                                    })
+                                }),
+                        ),
+                )
                 .into_any_element(),
         )
     }
@@ -2700,11 +5174,16 @@ impl Render for NexoShellView {
             .on_action(cx.listener(Self::on_tab_next))
             .on_action(cx.listener(Self::on_tab_prev))
             .on_action(cx.listener(Self::on_cycle_theme))
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(Self::on_open_quick_open))
+            .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_reload_active))
             .on_action(cx.listener(Self::on_save_active))
             .on_action(cx.listener(Self::on_close_active_tab))
             .on_action(cx.listener(Self::on_next_doc_tab))
             .on_action(cx.listener(Self::on_prev_doc_tab))
             .on_action(cx.listener(Self::on_escape_overlay))
+            .on_action(cx.listener(Self::on_quit_requested))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -2717,45 +5196,179 @@ impl Render for NexoShellView {
             .child(body_row)
             .child(self.render_status_bar(window, cx))
             .children(self.render_context_menu(cx))
+            .children(self.render_palette_modal(cx))
+            .children(self.render_switch_prompt_modal(cx))
+            .children(self.render_exit_prompt_modal(cx))
             .children(self.render_close_prompt_modal(cx))
     }
 }
 
+/// Captures a workspace-scoped state snapshot without leaking recovery tabs into persisted sessions.
+pub fn build_persisted_state(
+    workspace_id: WorkspaceId,
+    theme_id: ThemeId,
+    tabs: &TabManager,
+) -> ShellPersistedState {
+    let mut persisted_paths = Vec::new();
+    let mut active_tab = None;
+    for tab in &tabs.tabs {
+        if tab.is_read_only_recovery {
+            continue;
+        }
+        let Some(rel) = tab.relative_path.as_ref() else {
+            continue;
+        };
+        if path_is_inside_recovery(rel) {
+            continue;
+        }
+        if tabs.active == Some(tab.id) {
+            active_tab = Some(persisted_paths.len());
+        }
+        persisted_paths.push(rel.clone());
+    }
+    ShellPersistedState {
+        workspace_id,
+        preferences: ShellPreferences {
+            theme: Some(theme_id.slug().to_string()),
+        },
+        session: ShellSessionSnapshot {
+            tabs: persisted_paths,
+            active_tab,
+        },
+    }
+}
+
+fn collect_unsaved_for_switch(
+    tabs: &TabManager,
+    is_dirty: impl Fn(TabId) -> bool,
+) -> (Vec<String>, Vec<TabId>, Vec<TabId>) {
+    let mut dirty_titles = Vec::new();
+    let mut dirty_ids = Vec::new();
+    let mut saving_ids = Vec::new();
+    for tab in &tabs.tabs {
+        let dirty = is_dirty(tab.id);
+        let saving = tab.is_saving || tab.active_save_seq.is_some();
+        if dirty || saving {
+            dirty_titles.push(tab.title.clone());
+        }
+        if dirty {
+            dirty_ids.push(tab.id);
+        }
+        if saving {
+            saving_ids.push(tab.id);
+        }
+    }
+    (dirty_titles, dirty_ids, saving_ids)
+}
+
+fn bind_shell_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-b", TogglePrimarySidebar, None),
+        KeyBinding::new("ctrl-j", ToggleBottomPanel, None),
+        KeyBinding::new("ctrl-alt-b", ToggleSecondarySidebar, None),
+        KeyBinding::new("f6", FocusNextZone, None),
+        KeyBinding::new("shift-f6", FocusPrevZone, None),
+        KeyBinding::new("tab", TabNext, None),
+        KeyBinding::new("shift-tab", TabPrev, None),
+        KeyBinding::new("ctrl-shift-t", CycleTheme, None),
+        KeyBinding::new("ctrl-o", OpenFolder, None),
+        KeyBinding::new("ctrl-p", OpenQuickOpen, None),
+        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+        KeyBinding::new("f1", OpenCommandPalette, None),
+        KeyBinding::new("ctrl-s", SaveActiveFile, None),
+        KeyBinding::new("ctrl-w", CloseActiveTab, None),
+        KeyBinding::new("ctrl-tab", NextDocumentTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevDocumentTab, None),
+        KeyBinding::new("escape", EscapeOverlay, None),
+        KeyBinding::new("up", TreeUp, Some("NexoExplorer")),
+        KeyBinding::new("down", TreeDown, Some("NexoExplorer")),
+        KeyBinding::new("left", TreeLeft, Some("NexoExplorer")),
+        KeyBinding::new("right", TreeRight, Some("NexoExplorer")),
+        KeyBinding::new("home", TreeHome, Some("NexoExplorer")),
+        KeyBinding::new("end", TreeEnd, Some("NexoExplorer")),
+        KeyBinding::new("enter", TreeOpen, Some("NexoExplorer")),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]);
+    bind_editor_keys(cx);
+}
+
+/// Public production entrypoint injecting an optional real backend, initial session, folder-open
+/// factory, and off-thread persistence sink.
+pub fn run_shell_with_config(config: ShellLaunchConfig) {
+    init_logger(config.options.log_file.clone());
+    log::info!(target: "nexo_shell", "starting nexo_shell");
+
+    Application::new()
+        .with_assets(NexoAssets)
+        .run(move |cx: &mut App| {
+            bind_shell_keys(cx);
+
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let launch_cfg = config.clone();
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |window, cx| cx.new(move |cx| NexoShellView::new_with_config(launch_cfg, window, cx)),
+                )
+                .expect("open Nexo Shell window");
+
+            let _ = window.update(cx, |root, window, cx| {
+                let scale = window.scale_factor();
+                let vp = window.viewport_size();
+                log::info!(
+                    target: "nexo_shell",
+                    "shell_window_opened scale={:.2} viewport={}x{} theme={}",
+                    scale,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    root.theme.id
+                );
+
+                cx.observe_window_bounds(window, |view, window, cx| {
+                    let vp = window.viewport_size();
+                    let w = f32::from(vp.width);
+                    let h = f32::from(vp.height);
+                    view.resize_events += 1;
+                    view.state.apply_viewport(w, h);
+                    log::info!(
+                        target: "nexo_shell",
+                        "shell_bounds_changed count={} viewport={:.0}x{:.0} primary_open={} secondary_open={}",
+                        view.resize_events,
+                        w,
+                        h,
+                        view.state.effective_primary_open(),
+                        view.state.effective_secondary_open()
+                    );
+                    cx.notify();
+                })
+                .detach();
+
+                cx.activate(true);
+            });
+        });
+}
+
 pub fn run_shell(options: ShellOptions) {
+    if options.auto_verify_secs.is_none() {
+        run_shell_with_config(ShellLaunchConfig::demo(options));
+        return;
+    }
+
     init_logger(options.log_file.clone());
     log::info!(target: "nexo_shell", "starting nexo_shell");
 
     Application::new()
         .with_assets(NexoAssets)
         .run(move |cx: &mut App| {
-            cx.bind_keys([
-                KeyBinding::new("ctrl-b", TogglePrimarySidebar, None),
-                KeyBinding::new("ctrl-j", ToggleBottomPanel, None),
-                KeyBinding::new("ctrl-alt-b", ToggleSecondarySidebar, None),
-                KeyBinding::new("f6", FocusNextZone, None),
-                KeyBinding::new("shift-f6", FocusPrevZone, None),
-                KeyBinding::new("tab", TabNext, None),
-                KeyBinding::new("shift-tab", TabPrev, None),
-                KeyBinding::new("ctrl-shift-t", CycleTheme, None),
-                KeyBinding::new("ctrl-s", SaveActiveFile, None),
-                KeyBinding::new("ctrl-w", CloseActiveTab, None),
-                KeyBinding::new("ctrl-tab", NextDocumentTab, None),
-                KeyBinding::new("ctrl-shift-tab", PrevDocumentTab, None),
-                KeyBinding::new("escape", EscapeOverlay, None),
-                KeyBinding::new("up", TreeUp, Some("NexoExplorer")),
-                KeyBinding::new("down", TreeDown, Some("NexoExplorer")),
-                KeyBinding::new("left", TreeLeft, Some("NexoExplorer")),
-                KeyBinding::new("right", TreeRight, Some("NexoExplorer")),
-                KeyBinding::new("home", TreeHome, Some("NexoExplorer")),
-                KeyBinding::new("end", TreeEnd, Some("NexoExplorer")),
-                KeyBinding::new("enter", TreeOpen, Some("NexoExplorer")),
-                KeyBinding::new("ctrl-q", Quit, None),
-            ]);
-            bind_editor_keys(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            bind_shell_keys(cx);
 
             let mem_backend = InMemoryWorkspaceBackend::demo_workspace();
             let backend: Arc<dyn WorkspaceBackend> = mem_backend.clone();
+            let mut demo_cfg = ShellLaunchConfig::demo(options.clone());
+            demo_cfg.initial_backend = Some(backend);
 
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             let window = cx
@@ -2764,10 +5377,7 @@ pub fn run_shell(options: ShellOptions) {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     },
-                    move |window, cx| {
-                        let backend_ref = backend.clone();
-                        cx.new(move |cx| NexoShellView::new_with_backend(backend_ref, window, cx))
-                    },
+                    move |window, cx| cx.new(move |cx| NexoShellView::new_with_config(demo_cfg, window, cx)),
                 )
                 .expect("open Nexo Shell window");
 
@@ -2910,6 +5520,21 @@ pub fn run_shell(options: ShellOptions) {
                             recovery_readonly_ok,
                             root.explorer.recovery_items.len()
                         );
+                        root.open_palette(PaletteMode::QuickOpen, window, cx);
+                        root.palette.push_str("editor");
+                        let qo_hits = root.current_palette_entries().len();
+                        root.open_palette(PaletteMode::CommandPalette, window, cx);
+                        root.palette.push_str("carpeta");
+                        let cmd_hits = root.current_palette_entries().len();
+                        root.palette.close();
+                        root.focus_active_zone(window, cx);
+                        log::info!(
+                            target: "nexo_shell",
+                            "auto_verify_a013 workspace_id={} quick_open_hits={} cmd_hits={}",
+                            root.backend.as_ref().map(|b| b.workspace_id().0).unwrap_or(0),
+                            qo_hits,
+                            cmd_hits
+                        );
                         cx.notify();
                     });
 
@@ -2923,4 +5548,667 @@ pub fn run_shell(options: ShellOptions) {
                 .detach();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::EditorModel;
+
+    #[test]
+    fn persisted_state_filters_recovery_tabs_and_remaps_active_index() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab(
+            "previous",
+            Some(PathBuf::from("src/.nexo-save-1-1/previous")),
+            Some("rec".into()),
+            true,
+        );
+        let (t2, _) = mgr.open_tab(
+            "main.rs",
+            Some(PathBuf::from("src/main.rs")),
+            Some("fn main() {}".into()),
+            false,
+        );
+        let (t3, _) = mgr.open_tab(
+            "lib.rs",
+            Some(PathBuf::from("src/lib.rs")),
+            Some("pub fn ok() {}".into()),
+            false,
+        );
+        mgr.activate(t3);
+        let snap = build_persisted_state(WorkspaceId(7), ThemeId::HighContrast, &mgr);
+        assert_eq!(snap.workspace_id, WorkspaceId(7));
+        assert_eq!(
+            snap.preferences.theme.as_deref(),
+            Some("nexo-high-contrast")
+        );
+        assert_eq!(
+            snap.session.tabs,
+            vec![PathBuf::from("src/main.rs"), PathBuf::from("src/lib.rs")]
+        );
+        assert_eq!(snap.session.active_tab, Some(1));
+
+        mgr.activate(t1);
+        let snap_when_recovery_active =
+            build_persisted_state(WorkspaceId(7), ThemeId::Daylight, &mgr);
+        assert_eq!(snap_when_recovery_active.session.active_tab, None);
+        let _ = t2;
+    }
+
+    #[test]
+    fn workspace_switch_guard_detects_dirty_and_saving_tabs() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab("a.rs", Some(PathBuf::from("a.rs")), Some("a".into()), false);
+        let (t2, _) = mgr.open_tab("b.rs", Some(PathBuf::from("b.rs")), Some("b".into()), false);
+        let mut ed1 = EditorModel::from_text("a");
+        ed1.insert_text("!").unwrap();
+        let ed2 = EditorModel::from_text("b");
+        let _save_req = mgr.begin_save(t2, &ed2, false).unwrap();
+
+        let (titles, dirty_ids, saving_ids) =
+            collect_unsaved_for_switch(&mgr, |id| id == t1 && ed1.is_dirty());
+        assert_eq!(titles, vec!["a.rs".to_string(), "b.rs".to_string()]);
+        assert_eq!(dirty_ids, vec![t1]);
+        assert_eq!(saving_ids, vec![t2]);
+    }
+
+    fn test_runtime(ws_id: u64) -> ShellRuntimeSnapshot {
+        ShellRuntimeSnapshot {
+            workspace_id: Some(WorkspaceId(ws_id)),
+            epoch: 1,
+            theme_id: ThemeId::Obsidian,
+            focus_zone: FocusZone::EditorArea,
+            active_tab: None,
+            persist_seq: 0,
+        }
+    }
+
+    #[test]
+    fn edit_during_deferred_workspace_load_invalidates_switch_and_preserves_workspace() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab(
+            "a.rs",
+            Some(PathBuf::from("a.rs")),
+            Some("init".into()),
+            false,
+        );
+        let mut ed = EditorModel::from_text("init");
+
+        let mut coord = WorkspaceSwitchCoordinator::new();
+        let runtime = test_runtime(10);
+        let seq = coord.start_open(PathBuf::from("/ws-two"), runtime, false, &mgr, |_| {
+            (ed.revision(), ed.is_dirty())
+        });
+
+        // User edits while WorkspaceOpenCallback is in flight off the UI thread.
+        ed.insert_text("local edit").unwrap();
+
+        let (target, validation) = coord
+            .finish_open(seq, runtime, &mgr, |_| (ed.revision(), ed.is_dirty()))
+            .expect("latest open finishes");
+        assert_eq!(target, PathBuf::from("/ws-two"));
+        assert!(matches!(
+            validation,
+            SwitchValidationResult::Invalidated { .. }
+        ));
+        assert!(mgr.tab(t1).is_some());
+        assert!(ed.is_dirty());
+    }
+
+    #[test]
+    fn save_started_during_deferred_workspace_load_invalidates_switch() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab(
+            "a.rs",
+            Some(PathBuf::from("a.rs")),
+            Some("init".into()),
+            false,
+        );
+        let ed = EditorModel::from_text("init");
+
+        let mut coord = WorkspaceSwitchCoordinator::new();
+        let runtime = test_runtime(10);
+        let seq = coord.start_open(PathBuf::from("/ws-two"), runtime, false, &mgr, |_| {
+            (ed.revision(), ed.is_dirty())
+        });
+
+        let _pending_save = mgr.begin_save(t1, &ed, false).unwrap();
+
+        let (_, validation) = coord
+            .finish_open(seq, runtime, &mgr, |_| (ed.revision(), ed.is_dirty()))
+            .unwrap();
+        assert!(matches!(
+            validation,
+            SwitchValidationResult::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn discard_authorization_rejects_further_edits_and_save_all_cancels_on_posterior_edit() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab(
+            "a.rs",
+            Some(PathBuf::from("a.rs")),
+            Some("v1".into()),
+            false,
+        );
+        let mut ed1 = EditorModel::from_text("v1");
+        ed1.insert_text("+").unwrap();
+
+        let mut coord = WorkspaceSwitchCoordinator::new();
+        let runtime = test_runtime(10);
+        // Authorized discard captures exact rev 1; editing to rev 2 invalidates it.
+        let discard_seq = coord.start_open(PathBuf::from("/ws-two"), runtime, true, &mgr, |_| {
+            (ed1.revision(), ed1.is_dirty())
+        });
+        ed1.insert_text("more").unwrap();
+        let (_, validation) = coord
+            .finish_open(discard_seq, runtime, &mgr, |_| {
+                (ed1.revision(), ed1.is_dirty())
+            })
+            .unwrap();
+        assert!(matches!(
+            validation,
+            SwitchValidationResult::Invalidated { .. }
+        ));
+
+        // Guardar todo y abrir: save succeeds then user edits before folder open completes.
+        let save_req = mgr.begin_save(t1, &ed1, false).unwrap();
+        coord.begin_save_all(PathBuf::from("/ws-two"));
+        let outcome = crate::explorer::SaveOutcome {
+            relative_path: PathBuf::from("a.rs"),
+            saved_text: ed1.text().to_string(),
+            recovery: PathBuf::from(".nexo-save-1/previous"),
+        };
+        assert!(matches!(
+            mgr.complete_save(&save_req, Ok(outcome), Some(&mut ed1)),
+            SaveCompletionEffect::SavedClean { .. }
+        ));
+        let ready_target = coord
+            .evaluate_save_all_progress(&mgr, |_| (ed1.revision(), ed1.is_dirty()))
+            .unwrap()
+            .expect("all saves clean so load starts");
+        let load_seq = coord.start_open(ready_target, runtime, false, &mgr, |_| {
+            (ed1.revision(), ed1.is_dirty())
+        });
+
+        ed1.insert_text("posterior").unwrap();
+        let (_, validation) = coord
+            .finish_open(load_seq, runtime, &mgr, |_| {
+                (ed1.revision(), ed1.is_dirty())
+            })
+            .unwrap();
+        assert!(matches!(
+            validation,
+            SwitchValidationResult::Invalidated { .. }
+        ));
+
+        // Even if posterior edit happens while save_all is still waiting, pending switch cancels.
+        let save_req2 = mgr.begin_save(t1, &ed1, false).unwrap();
+        coord.begin_save_all(PathBuf::from("/ws-two"));
+        ed1.insert_text("!").unwrap();
+        let outcome2 = crate::explorer::SaveOutcome {
+            relative_path: PathBuf::from("a.rs"),
+            saved_text: "old".into(),
+            recovery: PathBuf::from(".nexo-save-2/previous"),
+        };
+        let eff2 = mgr.complete_save(&save_req2, Ok(outcome2), Some(&mut ed1));
+        assert!(matches!(
+            eff2,
+            SaveCompletionEffect::SavedWithSubsequentEdits { .. }
+        ));
+        assert!(
+            coord
+                .evaluate_save_all_progress(&mgr, |_| (ed1.revision(), ed1.is_dirty()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ordered_persistence_never_overwrites_newer_snapshot_and_flushes_before_reopen() {
+        let queue = OrderedPersistenceQueue::new();
+        let started_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_first_finish = Arc::new((Mutex::new(false), Condvar::new()));
+        type PersistedSlot = Arc<Mutex<Option<(WorkspaceId, Option<String>, Vec<PathBuf>)>>>;
+        let written: PersistedSlot = Arc::new(Mutex::new(None));
+        let history_order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let s1 = ShellPersistedState {
+            workspace_id: WorkspaceId(1),
+            preferences: ShellPreferences {
+                theme: Some("nexo-obsidian".into()),
+            },
+            session: ShellSessionSnapshot {
+                tabs: vec![PathBuf::from("a.rs")],
+                active_tab: Some(0),
+            },
+        };
+        let s2 = ShellPersistedState {
+            workspace_id: WorkspaceId(1),
+            preferences: ShellPreferences {
+                theme: Some("nexo-daylight".into()),
+            },
+            session: ShellSessionSnapshot {
+                tabs: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+                active_tab: Some(1),
+            },
+        };
+        let s3 = ShellPersistedState {
+            workspace_id: WorkspaceId(1),
+            preferences: ShellPreferences {
+                theme: Some("nexo-high-contrast".into()),
+            },
+            session: ShellSessionSnapshot {
+                tabs: vec![PathBuf::from("c.rs")],
+                active_tab: Some(0),
+            },
+        };
+
+        let st_flag = Arc::clone(&started_first);
+        let rel_flag = Arc::clone(&allow_first_finish);
+        let wr1 = Arc::clone(&written);
+        let ho1 = Arc::clone(&history_order);
+        let cb_slow: StatePersistCallback = Arc::new(move |snap| {
+            {
+                let mut g = st_flag.0.lock().unwrap();
+                *g = true;
+                st_flag.1.notify_all();
+            }
+            {
+                let mut g = rel_flag.0.lock().unwrap();
+                while !*g {
+                    g = rel_flag.1.wait(g).unwrap();
+                }
+            }
+            *wr1.lock().unwrap() = Some((
+                snap.workspace_id,
+                snap.preferences.theme.clone(),
+                snap.session.tabs.clone(),
+            ));
+            ho1.lock().unwrap().push("s1".into());
+            Ok(())
+        });
+
+        let wr_fast = Arc::clone(&written);
+        let ho_fast = Arc::clone(&history_order);
+        let cb_fast: StatePersistCallback = Arc::new(move |snap| {
+            *wr_fast.lock().unwrap() = Some((
+                snap.workspace_id,
+                snap.preferences.theme.clone(),
+                snap.session.tabs.clone(),
+            ));
+            ho_fast
+                .lock()
+                .unwrap()
+                .push(snap.preferences.theme.unwrap_or_else(|| "none".to_string()));
+            Ok(())
+        });
+
+        queue.enqueue(1, s1, cb_slow).unwrap();
+        {
+            let mut g = started_first.0.lock().unwrap();
+            while !*g {
+                g = started_first.1.wait(g).unwrap();
+            }
+        }
+        // Enqueue s2 then s3 while s1 is stalled: s2 coalesces into s3, neither runs before s1.
+        queue.enqueue(1, s2, cb_fast.clone()).unwrap();
+        queue.enqueue(1, s3, cb_fast.clone()).unwrap();
+
+        {
+            let mut g = allow_first_finish.0.lock().unwrap();
+            *g = true;
+            allow_first_finish.1.notify_all();
+        }
+        queue.flush();
+
+        assert_eq!(
+            written.lock().unwrap().as_ref(),
+            Some(&(
+                WorkspaceId(1),
+                Some("nexo-high-contrast".to_string()),
+                vec![PathBuf::from("c.rs")],
+            ))
+        );
+        assert_eq!(
+            *history_order.lock().unwrap(),
+            vec!["s1", "nexo-high-contrast"]
+        );
+
+        // Simulate reopening the same root: flush sees s3 on disk before workspace #2 loads,
+        // then workspace #2 (id=2, epoch=2) persists after reopened state without interference.
+        queue.flush();
+        let reopened_read = written.lock().unwrap().clone().unwrap();
+        assert_eq!(reopened_read.1.as_deref(), Some("nexo-high-contrast"));
+
+        let s_reopened = ShellPersistedState {
+            workspace_id: WorkspaceId(2),
+            preferences: ShellPreferences {
+                theme: Some("nexo-daylight".into()),
+            },
+            session: ShellSessionSnapshot {
+                tabs: vec![PathBuf::from("c.rs"), PathBuf::from("d.rs")],
+                active_tab: Some(1),
+            },
+        };
+        queue.enqueue(2, s_reopened, cb_fast).unwrap();
+        assert_eq!(
+            queue.shutdown_with_timeout(Duration::from_secs(2)),
+            PersistDrainOutcome::Completed { error: None }
+        );
+        assert_eq!(
+            written.lock().unwrap().as_ref(),
+            Some(&(
+                WorkspaceId(2),
+                Some("nexo-daylight".to_string()),
+                vec![PathBuf::from("c.rs"), PathBuf::from("d.rs")],
+            ))
+        );
+    }
+
+    #[test]
+    fn persistence_drain_bounds_timeout_catches_panic_and_reports_stopped_worker() {
+        let queue = OrderedPersistenceQueue::new();
+        let snap = ShellPersistedState {
+            workspace_id: WorkspaceId(9),
+            preferences: ShellPreferences {
+                theme: Some("nexo-obsidian".into()),
+            },
+            session: ShellSessionSnapshot::default(),
+        };
+
+        // 1. Panic in callback does not leave active_job stuck and surfaces explicit error.
+        let panic_cb: StatePersistCallback = Arc::new(|_| -> Result<(), String> {
+            panic!("boom");
+        });
+        queue.enqueue(1, snap.clone(), panic_cb).unwrap();
+        let panic_res = queue.flush_with_timeout(Duration::from_secs(2));
+        assert!(matches!(
+            panic_res,
+            PersistDrainOutcome::Completed { error: Some(_) }
+        ));
+
+        // 2. Hung callback returns TimedOut instead of blocking indefinitely.
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let st = Arc::clone(&started);
+        let rel = Arc::clone(&release);
+        let slow_cb: StatePersistCallback = Arc::new(move |_| {
+            {
+                let mut g = st.0.lock().unwrap();
+                *g = true;
+                st.1.notify_all();
+            }
+            let mut g = rel.0.lock().unwrap();
+            while !*g {
+                g = rel.1.wait(g).unwrap();
+            }
+            Ok(())
+        });
+        queue.enqueue(1, snap.clone(), slow_cb).unwrap();
+        {
+            let mut g = started.0.lock().unwrap();
+            while !*g {
+                g = started.1.wait(g).unwrap();
+            }
+        }
+        assert_eq!(
+            queue.flush_with_timeout(Duration::from_millis(25)),
+            PersistDrainOutcome::TimedOut
+        );
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        assert_eq!(
+            queue.shutdown_with_timeout(Duration::from_secs(2)),
+            PersistDrainOutcome::Completed { error: None }
+        );
+
+        // 3. Enqueueing after worker stopped returns Err without blocking.
+        let ok_cb: StatePersistCallback = Arc::new(|_| Ok(()));
+        assert!(queue.enqueue(1, snap, ok_cb).is_err());
+    }
+
+    #[test]
+    fn reopen_same_root_invalidates_stale_restore_when_theme_focus_or_session_changes() {
+        let mgr = TabManager::new();
+        let initial_runtime = ShellRuntimeSnapshot {
+            workspace_id: Some(WorkspaceId(4)),
+            epoch: 1,
+            theme_id: ThemeId::Obsidian,
+            focus_zone: FocusZone::EditorArea,
+            active_tab: None,
+            persist_seq: 1,
+        };
+
+        let mut coord = WorkspaceSwitchCoordinator::new();
+        let seq = coord.start_open(
+            PathBuf::from("/same-root"),
+            initial_runtime,
+            false,
+            &mgr,
+            |_| (Revision(0), false),
+        );
+
+        // User switches theme and focus zone while WorkspaceOpenCallback reads state.json.
+        let mutated_runtime = ShellRuntimeSnapshot {
+            theme_id: ThemeId::Daylight,
+            focus_zone: FocusZone::PrimarySidebar,
+            persist_seq: 2,
+            ..initial_runtime
+        };
+
+        let (_, validation) = coord
+            .finish_open(seq, mutated_runtime, &mgr, |_| (Revision(0), false))
+            .unwrap();
+        assert!(matches!(
+            validation,
+            SwitchValidationResult::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn exit_guard_blocks_dirty_and_saving_and_cancels_save_all_on_failure_or_edit() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab(
+            "a.rs",
+            Some(PathBuf::from("a.rs")),
+            Some("v1".into()),
+            false,
+        );
+        let mut ed1 = EditorModel::from_text("v1");
+        ed1.insert_text("!").unwrap();
+
+        let (dirty_titles, dirty_ids, saving_ids) =
+            collect_unsaved_for_switch(&mgr, |id| id == t1 && ed1.is_dirty());
+        assert_eq!(dirty_titles, vec!["a.rs".to_string()]);
+        assert_eq!(dirty_ids, vec![t1]);
+        assert!(saving_ids.is_empty());
+
+        // Active save blocks silent exit and is reported in saving_tabs.
+        let req = mgr.begin_save(t1, &ed1, false).unwrap();
+        let (dirty_titles_2, _, saving_ids_2) =
+            collect_unsaved_for_switch(&mgr, |id| id == t1 && ed1.is_dirty());
+        assert_eq!(dirty_titles_2, vec!["a.rs".to_string()]);
+        assert_eq!(saving_ids_2, vec![t1]);
+
+        // Posterior edit while saving keeps dirty after completion and blocks exit.
+        ed1.insert_text("?").unwrap();
+        let outcome = crate::explorer::SaveOutcome {
+            relative_path: PathBuf::from("a.rs"),
+            saved_text: "v1!".into(),
+            recovery: PathBuf::from(".nexo-save-9/previous"),
+        };
+        assert!(matches!(
+            mgr.complete_save(&req, Ok(outcome), Some(&mut ed1)),
+            SaveCompletionEffect::SavedWithSubsequentEdits { .. }
+        ));
+        assert!(ed1.is_dirty());
+    }
+
+    #[test]
+    fn native_close_policy_is_fail_closed_and_unified_exit_handles_clean_dirty_and_retry_flows() {
+        // 1. Fail-closed update failure: window stays open when update returns None or false.
+        assert!(!fail_closed_close_result(None));
+        assert!(!fail_closed_close_result(Some(false)));
+        assert!(fail_closed_close_result(Some(true)));
+
+        // 2. Normal clean exit authorizes persist drain and quits cleanly when drain succeeds.
+        let mut mgr = TabManager::new();
+        let (t1, _) = mgr.open_tab(
+            "clean.rs",
+            Some(PathBuf::from("clean.rs")),
+            Some("v1".into()),
+            false,
+        );
+        let mut ed1 = EditorModel::from_text("v1");
+        let runtime = test_runtime(10);
+
+        let mut exit = ExitCoordinator::new();
+        assert_eq!(
+            exit.request_exit(runtime, &mgr, |_| (ed1.revision(), ed1.is_dirty())),
+            ExitStep::StartPersistDrain {
+                discard_dirty: false
+            }
+        );
+        exit.mark_drain_started(Some(1));
+        let after_clean = exit
+            .finish_drain(
+                PersistDrainOutcome::Completed { error: None },
+                ShellRuntimeSnapshot {
+                    persist_seq: 1,
+                    ..runtime
+                },
+                &mgr,
+                |_| (ed1.revision(), ed1.is_dirty()),
+            )
+            .unwrap();
+        assert_eq!(after_clean, ExitStep::QuitNow);
+        assert!(exit.authorized_to_quit);
+
+        // 3. Native close with dirty doc blocks exit and prompts instead of quitting.
+        ed1.insert_text("dirty").unwrap();
+        let mut dirty_exit = ExitCoordinator::new();
+        assert_eq!(
+            dirty_exit.request_exit(runtime, &mgr, |_| (ed1.revision(), ed1.is_dirty())),
+            ExitStep::KeepOpen
+        );
+        assert!(dirty_exit.prompt.is_some());
+        assert!(!dirty_exit.authorized_to_quit);
+
+        // 4. Persistence timeout followed by posterior edit invalidates BOTH retry and
+        // exit-without-saving-session, preserving dirty document instead of discarding edits.
+        let mut clean_mgr = TabManager::new();
+        let (_t2, _) = clean_mgr.open_tab(
+            "b.rs",
+            Some(PathBuf::from("b.rs")),
+            Some("base".into()),
+            false,
+        );
+        let mut ed2 = EditorModel::from_text("base");
+        let mut retry_exit = ExitCoordinator::new();
+        assert_eq!(
+            retry_exit.request_exit(runtime, &clean_mgr, |_| (ed2.revision(), ed2.is_dirty())),
+            ExitStep::StartPersistDrain {
+                discard_dirty: false
+            }
+        );
+        retry_exit.mark_drain_started(Some(5));
+        let drained_timeout = retry_exit
+            .finish_drain(
+                PersistDrainOutcome::TimedOut,
+                ShellRuntimeSnapshot {
+                    persist_seq: 5,
+                    ..runtime
+                },
+                &clean_mgr,
+                |_| (ed2.revision(), ed2.is_dirty()),
+            )
+            .unwrap();
+        assert_eq!(drained_timeout, ExitStep::KeepOpen);
+        assert!(
+            retry_exit
+                .prompt
+                .as_ref()
+                .and_then(|p| p.persist_error.as_ref())
+                .is_some()
+        );
+
+        // User edits document while error modal is open -> both retry and skip-session reject!
+        ed2.insert_text("!").unwrap();
+        let rt5 = ShellRuntimeSnapshot {
+            persist_seq: 5,
+            ..runtime
+        };
+        assert!(
+            retry_exit
+                .retry_persist_and_exit(rt5, &clean_mgr, |_| (ed2.revision(), ed2.is_dirty()))
+                .is_err()
+        );
+        assert!(
+            retry_exit
+                .exit_without_saving_session(rt5, &clean_mgr, |_| (ed2.revision(), ed2.is_dirty()))
+                .is_err()
+        );
+        assert!(!retry_exit.authorized_to_quit);
+        assert!(
+            retry_exit
+                .prompt
+                .as_ref()
+                .is_some_and(|p| !p.dirty_titles.is_empty())
+        );
+
+        // 5. Authorized discard is tied to exact revision; further edit invalidates it.
+        let mut discard_exit = ExitCoordinator::new();
+        assert_eq!(
+            discard_exit
+                .authorize_discard_and_exit(runtime, &mgr, |_| (ed1.revision(), ed1.is_dirty())),
+            ExitStep::StartPersistDrain {
+                discard_dirty: true
+            }
+        );
+        ed1.insert_text("more").unwrap();
+        assert!(
+            discard_exit
+                .exit_without_saving_session(runtime, &mgr, |_| (ed1.revision(), ed1.is_dirty()))
+                .is_err()
+        );
+        assert!(!discard_exit.authorized_to_quit);
+
+        // 6. Clean retry without edits succeeds and skips session only when clean/authorized.
+        let mut skip_exit = ExitCoordinator::new();
+        let ed_clean = EditorModel::from_text("base");
+        let _ = skip_exit.request_exit(runtime, &clean_mgr, |_| {
+            (ed_clean.revision(), ed_clean.is_dirty())
+        });
+        skip_exit.mark_drain_started(Some(7));
+        let _ = skip_exit.finish_drain(
+            PersistDrainOutcome::Completed {
+                error: Some("disk full".into()),
+            },
+            ShellRuntimeSnapshot {
+                persist_seq: 7,
+                ..runtime
+            },
+            &clean_mgr,
+            |_| (ed_clean.revision(), ed_clean.is_dirty()),
+        );
+        assert_eq!(
+            skip_exit
+                .exit_without_saving_session(
+                    ShellRuntimeSnapshot {
+                        persist_seq: 7,
+                        ..runtime
+                    },
+                    &clean_mgr,
+                    |_| (ed_clean.revision(), ed_clean.is_dirty()),
+                )
+                .unwrap(),
+            ExitStep::QuitNow
+        );
+        let _ = t1;
+    }
 }

@@ -37,6 +37,15 @@ impl ThemeId {
             Self::HighContrast => "nexo-high-contrast",
         }
     }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nexo-obsidian" | "obsidian" => Some(Self::Obsidian),
+            "nexo-daylight" | "daylight" => Some(Self::Daylight),
+            "nexo-high-contrast" | "high-contrast" => Some(Self::HighContrast),
+            _ => None,
+        }
+    }
 }
 
 /// Packed `0xRRGGBBAA` color token convertible directly to `gpui::Rgba`.

@@ -7,6 +7,7 @@
 //! - `editor`: pure editor view-model backed by `nexo-editor-core` (`DocumentBuffer`, `EditHistory`).
 //! - `explorer`: workspace file tree, `.nexo-save-*` safe recovery state, and `WorkspaceBackend`.
 //! - `tabs`: multi-tab document lifecycle, dirty confirmation, conflict and recovery states.
+//! - `palette`: command palette (`Ctrl+Shift+P`/`F1`) and Quick Open (`Ctrl+P`) state/ranking.
 //! - `gpui_editor`: virtualized GPUI multi-line editor view with selection, IME, and scroll.
 //! - `gpui_shell`: native GPUI window and shell renderer.
 
@@ -15,6 +16,7 @@ pub mod editor;
 pub mod explorer;
 pub mod gpui_editor;
 pub mod gpui_shell;
+pub mod palette;
 pub mod shell;
 pub mod tabs;
 pub mod theme;
