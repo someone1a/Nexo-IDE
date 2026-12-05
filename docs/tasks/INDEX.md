@@ -1,0 +1,52 @@
+# Índice de tareas
+
+El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está READY si todas sus dependencias están DONE.
+
+| ID | Propietario | Estado | Dependencias | Fase |
+| --- | --- | --- | --- | --- |
+| [C-001](C-001.md) | Codex | REVIEW | — | 0 |
+| [C-002](C-002.md) | Codex | TODO | [C-001](C-001.md) | 0 |
+| [A-001](A-001.md) | Antigravity | TODO | [C-001](C-001.md) | 0 |
+| [A-002](A-002.md) | Antigravity | TODO | [C-002](C-002.md), [A-001](A-001.md) | 0 |
+| [C-003](C-003.md) | Codex | TODO | [C-002](C-002.md), [A-002](A-002.md) | 0 |
+| [C-010](C-010.md) | Codex | TODO | [C-003](C-003.md) | 1 |
+| [A-010](A-010.md) | Antigravity | TODO | [C-003](C-003.md) | 1 |
+| [C-011](C-011.md) | Codex | TODO | [C-010](C-010.md) | 1 |
+| [C-012](C-012.md) | Codex | TODO | [C-010](C-010.md) | 1 |
+| [A-011](A-011.md) | Antigravity | TODO | [A-010](A-010.md), [C-011](C-011.md) | 1 |
+| [A-012](A-012.md) | Antigravity | TODO | [A-010](A-010.md), [C-012](C-012.md) | 1 |
+| [C-013](C-013.md) | Codex | TODO | [C-012](C-012.md) | 1 |
+| [A-013](A-013.md) | Antigravity | TODO | [A-011](A-011.md), [A-012](A-012.md), [C-013](C-013.md) | 1 |
+| [C-014](C-014.md) | Codex | TODO | [A-013](A-013.md) | 1 |
+| [C-020](C-020.md) | Codex | TODO | [C-014](C-014.md) | 2 |
+| [A-020](A-020.md) | Antigravity | TODO | [C-020](C-020.md) | 2 |
+| [C-021](C-021.md) | Codex | TODO | [C-014](C-014.md) | 2 |
+| [A-021](A-021.md) | Antigravity | TODO | [C-021](C-021.md), [A-020](A-020.md) | 2 |
+| [C-022](C-022.md) | Codex | TODO | [C-014](C-014.md) | 2 |
+| [A-022](A-022.md) | Antigravity | TODO | [A-021](A-021.md), [C-022](C-022.md) | 2 |
+| [C-023](C-023.md) | Codex | TODO | [A-022](A-022.md) | 2 |
+| [C-030](C-030.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-030](A-030.md) | Antigravity | TODO | [C-030](C-030.md) | 3 |
+| [C-031](C-031.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-031](A-031.md) | Antigravity | TODO | [C-031](C-031.md), [A-030](A-030.md) | 3 |
+| [C-032](C-032.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-032](A-032.md) | Antigravity | TODO | [C-032](C-032.md), [A-031](A-031.md) | 3 |
+| [C-033](C-033.md) | Codex | TODO | [A-032](A-032.md) | 3 |
+| [C-040](C-040.md) | Codex | TODO | [C-033](C-033.md) | 4 |
+| [A-040](A-040.md) | Antigravity | TODO | [C-040](C-040.md) | 4 |
+| [C-041](C-041.md) | Codex | TODO | [C-040](C-040.md) | 4 |
+| [C-042](C-042.md) | Codex | TODO | [C-040](C-040.md) | 4 |
+| [C-043](C-043.md) | Codex | TODO | [C-041](C-041.md) | 4 |
+| [A-041](A-041.md) | Antigravity | TODO | [A-040](A-040.md), [C-043](C-043.md) | 4 |
+| [C-044](C-044.md) | Codex | TODO | [A-041](A-041.md) | 4 |
+| [C-050](C-050.md) | Codex | TODO | [C-044](C-044.md) | 5 |
+| [A-050](A-050.md) | Antigravity | TODO | [C-050](C-050.md) | 5 |
+| [C-051](C-051.md) | Codex | TODO | [C-044](C-044.md) | 5 |
+| [A-051](A-051.md) | Antigravity | TODO | [C-051](C-051.md), [A-050](A-050.md) | 5 |
+| [C-052](C-052.md) | Codex | TODO | [C-044](C-044.md) | 5 |
+| [A-052](A-052.md) | Antigravity | TODO | [C-052](C-052.md), [A-051](A-051.md) | 5 |
+| [C-053](C-053.md) | Codex | TODO | [A-052](A-052.md) | 5 |
+| [C-060](C-060.md) | Codex | TODO | [C-053](C-053.md) | 6 |
+| [A-060](A-060.md) | Antigravity | TODO | [C-053](C-053.md) | 6 |
+| [C-061](C-061.md) | Codex | TODO | [C-060](C-060.md), [A-060](A-060.md) | 6 |
+| [C-062](C-062.md) | Codex | TODO | [C-061](C-061.md) | 6 |
