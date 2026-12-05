@@ -24,7 +24,10 @@ use crate::shell::{
     ACTIVITY_RAIL_WIDTH, BottomTab, FocusZone, MIN_EDITOR_WIDTH, SPLITTER_HIT_PX,
     STATUS_BAR_HEIGHT, ShellState, SidebarView, SplitterTarget, TITLE_BAR_HEIGHT,
 };
-use crate::tabs::{DocumentSyncState, TabId, TabManager, describe_service_error};
+use crate::tabs::{
+    DocumentSyncState, ReloadCompletionEffect, SaveCompletionEffect, TabId, TabManager,
+    describe_service_error,
+};
 use crate::theme::Theme;
 
 actions!(
@@ -299,7 +302,13 @@ impl NexoShellView {
         if created {
             let focus_handle = cx.focus_handle().tab_index(3).tab_stop(true);
             let theme = self.theme.clone();
-            let editor = cx.new(|_| EditorView::new(&text, theme, focus_handle));
+            let editor = cx.new(|_| {
+                if read_only_recovery {
+                    EditorView::new_read_only(&text, theme, focus_handle)
+                } else {
+                    EditorView::new(&text, theme, focus_handle)
+                }
+            });
             cx.observe(&editor, move |this, ed, cx| {
                 let dirty = ed.read(cx).model.is_dirty();
                 this.tabs.set_dirty_status(tab_id, dirty);
@@ -331,6 +340,9 @@ impl NexoShellView {
             return;
         }
 
+        let Some(open_seq) = self.tabs.begin_open(&rel) else {
+            return;
+        };
         let backend = self.backend.clone();
         let req_path = rel.clone();
         let task = cx.background_spawn(async move { backend.read(&req_path) });
@@ -339,6 +351,9 @@ impl NexoShellView {
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok(opened) => {
+                        if !view.tabs.finish_open(&rel, open_seq) {
+                            return;
+                        }
                         let title = opened
                             .relative_path
                             .file_name()
@@ -355,6 +370,7 @@ impl NexoShellView {
                         );
                     }
                     Err(err) => {
+                        view.tabs.cancel_pending_open(&rel);
                         let msg = describe_service_error(&err).to_string();
                         view.explorer.last_error = Some(msg.clone());
                         view.status_notice = Some(msg);
@@ -367,68 +383,91 @@ impl NexoShellView {
     }
 
     fn save_tab(&mut self, tab_id: TabId, close_after: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.tab(tab_id).cloned() else {
-            return;
-        };
-        if tab.is_read_only_recovery {
-            self.status_notice = Some(
-                "Copia de recuperación (.nexo-save-*) en solo lectura; no se sobrescribe.".into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(rel) = tab.relative_path.clone() else {
-            self.status_notice = Some("El documento no tiene ruta asociada.".into());
-            cx.notify();
-            return;
-        };
         let Some(editor) = self.editors.get(&tab_id).cloned() else {
             return;
         };
-        let next_text = editor.read(cx).model.text().to_string();
-        let baseline = tab.baseline_text.clone().unwrap_or_default();
-        self.tabs.mark_saving(tab_id, true);
-        self.status_notice = Some(format!("Guardando {}…", normalize_rel_display(&rel)));
+        let req = match editor.read_with(cx, |ed, _| {
+            self.tabs.begin_save(tab_id, &ed.model, close_after)
+        }) {
+            Ok(req) => req,
+            Err(msg) => {
+                self.status_notice = Some(msg.into());
+                cx.notify();
+                return;
+            }
+        };
+        self.status_notice = Some(format!(
+            "Guardando {} (rev {})…",
+            normalize_rel_display(&req.relative_path),
+            req.expected_revision.0
+        ));
         cx.notify();
 
         let backend = self.backend.clone();
-        let save_rel = rel.clone();
+        let save_path = req.relative_path.clone();
+        let baseline = req.baseline_text.clone();
+        let sent_text = req.sent_text.clone();
         let task =
-            cx.background_spawn(async move { backend.save(&save_rel, &baseline, next_text) });
+            cx.background_spawn(async move { backend.save(&save_path, &baseline, sent_text) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(outcome) => {
-                        let rec_display = normalize_rel_display(&outcome.recovery);
-                        if let Some(ed) = view.editors.get(&tab_id) {
-                            ed.update(cx, |ed, cx| {
-                                let _ = ed.model.mark_saved();
-                                cx.notify();
-                            });
-                        }
-                        view.tabs.apply_save_success(tab_id, outcome);
+                let effect = if let Some(ed_entity) = view.editors.get(&req.tab_id).cloned() {
+                    ed_entity.update(cx, |ed, cx| {
+                        let eff = view.tabs.complete_save(&req, result, Some(&mut ed.model));
+                        cx.notify();
+                        eff
+                    })
+                } else {
+                    view.tabs.complete_save(&req, result, None)
+                };
+                match effect {
+                    SaveCompletionEffect::IgnoredStale => return,
+                    SaveCompletionEffect::SavedClean {
+                        close_tab,
+                        recovery,
+                    } => {
+                        let rec_display = normalize_rel_display(&recovery);
                         view.status_notice = Some(format!("Guardado · respaldo: {rec_display}"));
-                        let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+                        let parent = req
+                            .relative_path
+                            .parent()
+                            .unwrap_or(Path::new(""))
+                            .to_path_buf();
                         view.refresh_explorer_dir(parent, cx);
-                        if close_after {
-                            view.tabs.force_close(tab_id);
-                            view.editors.remove(&tab_id);
+                        if close_tab {
+                            view.force_close_tab(req.tab_id, cx);
+                            return;
                         }
                     }
-                    Err(failure) => {
-                        // Preserves editor buffer and dirty state untouched.
-                        let has_recovery = failure.recovery.is_some();
-                        view.tabs.apply_save_failure(tab_id, failure.clone());
-                        view.status_notice = Some(match failure.recovery {
+                    SaveCompletionEffect::SavedWithSubsequentEdits { recovery } => {
+                        let rec_display = normalize_rel_display(&recovery);
+                        view.status_notice = Some(format!(
+                            "Guardada rev {}; hay cambios posteriores sin guardar · respaldo: {rec_display}",
+                            req.expected_revision.0
+                        ));
+                        let parent = req
+                            .relative_path
+                            .parent()
+                            .unwrap_or(Path::new(""))
+                            .to_path_buf();
+                        view.refresh_explorer_dir(parent, cx);
+                    }
+                    SaveCompletionEffect::Failed { cause, recovery } => {
+                        let has_recovery = recovery.is_some();
+                        view.status_notice = Some(match recovery {
                             Some(rec) => format!(
                                 "Error al guardar · recuperación: {}",
                                 normalize_rel_display(&rec)
                             ),
-                            None => describe_service_error(&failure.cause).to_string(),
+                            None => describe_service_error(&cause).to_string(),
                         });
                         if has_recovery {
-                            let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+                            let parent = req
+                                .relative_path
+                                .parent()
+                                .unwrap_or(Path::new(""))
+                                .to_path_buf();
                             view.refresh_explorer_dir(parent, cx);
                         }
                     }
@@ -440,32 +479,44 @@ impl NexoShellView {
     }
 
     fn reload_tab_from_disk(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let Some(rel) = self.tabs.tab(tab_id).and_then(|t| t.relative_path.clone()) else {
+        let Some(editor) = self.editors.get(&tab_id).cloned() else {
             return;
         };
+        let req = match editor.read_with(cx, |ed, _| self.tabs.begin_reload(tab_id, &ed.model)) {
+            Ok(req) => req,
+            Err(msg) => {
+                self.status_notice = Some(msg.into());
+                cx.notify();
+                return;
+            }
+        };
         let backend = self.backend.clone();
-        let task = cx.background_spawn(async move { backend.read(&rel) });
+        let req_path = req.relative_path.clone();
+        let task = cx.background_spawn(async move { backend.read(&req_path) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(opened) => {
-                        if let Some(ed) = view.editors.get(&tab_id) {
-                            let next_text = opened.text.clone();
-                            ed.update(cx, |ed, cx| {
-                                let theme = ed.theme.clone();
-                                let focus = ed.focus_handle.clone();
-                                *ed = EditorView::new(&next_text, theme, focus);
-                                cx.notify();
-                            });
-                        }
-                        view.tabs.apply_disk_reload(tab_id, opened.text);
+                let effect = if let Some(ed_entity) = view.editors.get(&req.tab_id).cloned() {
+                    ed_entity.update(cx, |ed, cx| {
+                        let eff = view.tabs.complete_reload(&req, result, Some(&mut ed.model));
+                        cx.notify();
+                        eff
+                    })
+                } else {
+                    view.tabs.complete_reload(&req, result, None)
+                };
+                match effect {
+                    ReloadCompletionEffect::IgnoredStale => return,
+                    ReloadCompletionEffect::ReplacedBuffer { .. } => {
                         view.status_notice = Some("Archivo recargado desde disco.".into());
                     }
-                    Err(err) => {
-                        let msg = describe_service_error(&err).to_string();
-                        view.status_notice = Some(msg.clone());
-                        view.tabs.apply_external_conflict(tab_id, msg);
+                    ReloadCompletionEffect::PreservedLocalEditsOnRevisionChange => {
+                        view.status_notice = Some(
+                            "Se conservaron tus ediciones recientes frente a la recarga.".into(),
+                        );
+                    }
+                    ReloadCompletionEffect::Failed { cause } => {
+                        view.status_notice = Some(describe_service_error(&cause).to_string());
                     }
                 }
                 cx.notify();
@@ -475,6 +526,9 @@ impl NexoShellView {
     }
 
     fn request_close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(rel) = self.tabs.tab(tab_id).and_then(|t| t.relative_path.clone()) {
+            self.tabs.cancel_pending_open(&rel);
+        }
         let dirty = self
             .editors
             .get(&tab_id)
@@ -486,6 +540,9 @@ impl NexoShellView {
     }
 
     fn force_close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(rel) = self.tabs.tab(tab_id).and_then(|t| t.relative_path.clone()) {
+            self.tabs.cancel_pending_open(&rel);
+        }
         self.tabs.force_close(tab_id);
         self.editors.remove(&tab_id);
         cx.notify();
@@ -504,11 +561,12 @@ impl NexoShellView {
                 .editors
                 .get(&id)
                 .is_some_and(|ed| ed.read(cx).model.is_dirty());
-            if !dirty {
+            let saving = self.tabs.tab(id).is_some_and(|t| t.is_saving);
+            if !dirty && !saving {
                 self.tabs.force_close(id);
                 self.editors.remove(&id);
             } else {
-                self.tabs.request_close(id, true);
+                self.tabs.request_close(id, dirty);
                 break;
             }
         }
@@ -1489,7 +1547,7 @@ impl NexoShellView {
             let tab_id_close = tab.id;
             let tab_id_ctx = tab.id;
             let title_text = if tab.is_read_only_recovery {
-                format!("{} [Recup.]", tab.title)
+                format!("{} [Solo lectura · Recup.]", tab.title)
             } else {
                 tab.title.clone()
             };
@@ -1613,10 +1671,17 @@ impl NexoShellView {
                 let rev = ed.model.revision().0;
                 let lines = ed.model.line_count();
                 let path_label = tab.display_subtitle();
-                let mut text = format!(
-                    "{} › {} · Ropey rev {rev} · {lines} líneas",
-                    self.explorer.workspace_name, path_label
-                );
+                let mut text = if tab.is_read_only_recovery {
+                    format!(
+                        "{} › {} [SOLO LECTURA · Copia de recuperación .nexo-save-*] · {lines} líneas",
+                        self.explorer.workspace_name, path_label
+                    )
+                } else {
+                    format!(
+                        "{} › {} · Ropey rev {rev} · {lines} líneas",
+                        self.explorer.workspace_name, path_label
+                    )
+                };
                 if let Some(rec) = &tab.latest_recovery_path {
                     text.push_str(&format!(" · respaldo: {}", normalize_rel_display(rec)));
                 }
@@ -1705,6 +1770,89 @@ impl NexoShellView {
         tab: &crate::tabs::DocumentTab,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let t = &self.theme.tokens;
+        if tab.is_read_only_recovery
+            && !matches!(
+                tab.sync_state,
+                DocumentSyncState::ExternalConflict { .. } | DocumentSyncState::SaveFailed { .. }
+            )
+        {
+            let tab_id = tab.id;
+            let rec_path = tab.relative_path.clone();
+            return Some(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(t.bg_elevated.to_gpui())
+                    .border_b_1()
+                    .border_color(t.status_warning.to_gpui())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                svg()
+                                    .path("icons/warning.svg")
+                                    .size(px(14.))
+                                    .text_color(t.status_warning.to_gpui()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.fg_primary.to_gpui())
+                                    .child("Copia de recuperación (.nexo-save-*) en solo lectura. Puedes seleccionar y copiar sin modificar el archivo."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.render_small_button(
+                                "rec-copy-text",
+                                "Copiar todo",
+                                false,
+                                false,
+                                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                    if let Some(ed) = this.editors.get(&tab_id) {
+                                        let content = ed.read(cx).model.text().to_string();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(content));
+                                        this.status_notice = Some(
+                                            "Contenido de recuperación copiado al portapapeles."
+                                                .into(),
+                                        );
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .when_some(rec_path, |row, p| {
+                                row.child(self.render_small_button(
+                                    "rec-copy-path",
+                                    "Copiar ruta",
+                                    false,
+                                    false,
+                                    cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                        let s = normalize_rel_display(&p);
+                                        cx.write_to_clipboard(ClipboardItem::new_string(s.clone()));
+                                        this.status_notice = Some(format!("Ruta copiada: {s}"));
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         let (is_danger, message, recovery) = match &tab.sync_state {
             DocumentSyncState::ExternalConflict { message, recovery } => {
                 (true, message.clone(), recovery.clone())
@@ -1714,7 +1862,6 @@ impl NexoShellView {
             } => (true, message.clone(), recovery.clone()),
             _ => return None,
         };
-        let t = &self.theme.tokens;
         let accent = if is_danger {
             t.status_danger.to_gpui()
         } else {
@@ -2086,6 +2233,10 @@ impl NexoShellView {
                 let (ln, col) = ed.model.cursor_display_coords();
                 let dirty_text = if active_tab.is_some_and(|t| t.is_saving) {
                     "Guardando…"
+                } else if ed.model.is_read_only()
+                    || active_tab.is_some_and(|t| t.is_read_only_recovery)
+                {
+                    "Solo lectura (Recuperación)"
                 } else if ed.model.is_dirty() {
                     "Modificado"
                 } else {
@@ -2367,17 +2518,22 @@ impl NexoShellView {
                                     div()
                                         .text_size(px(14.))
                                         .text_color(t.fg_primary.to_gpui())
-                                        .child(SharedString::from(format!(
-                                            "¿Guardar cambios en {}?",
-                                            prompt.title
-                                        ))),
+                                        .child(SharedString::from(if prompt.save_in_flight {
+                                            format!("Guardado en curso en {}", prompt.title)
+                                        } else {
+                                            format!("¿Guardar cambios en {}?", prompt.title)
+                                        })),
                                 ),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(t.fg_secondary.to_gpui())
-                                .child("Si cierras sin guardar, perderás las modificaciones pendientes en el editor."),
+                                .child(if prompt.save_in_flight {
+                                    "Existe un guardado asíncrono pendiente. Espera a que termine o fuerza el cierre descartando el seguimiento."
+                                } else {
+                                    "Si cierras sin guardar, perderás las modificaciones pendientes en el editor."
+                                }),
                         )
                         .child(
                             div()
@@ -2398,7 +2554,11 @@ impl NexoShellView {
                                 ))
                                 .child(self.render_small_button(
                                     "modal-discard",
-                                    "No guardar",
+                                    if prompt.save_in_flight {
+                                        "Cerrar sin esperar"
+                                    } else {
+                                        "No guardar"
+                                    },
                                     false,
                                     true,
                                     cx.listener(move |this, _: &MouseUpEvent, w, cx| {
@@ -2406,17 +2566,19 @@ impl NexoShellView {
                                         this.focus_active_zone(w, cx);
                                     }),
                                 ))
-                                .child(self.render_small_button(
-                                    "modal-save",
-                                    "Guardar",
-                                    true,
-                                    false,
-                                    cx.listener(move |this, _: &MouseUpEvent, w, cx| {
-                                        this.tabs.cancel_close_prompt();
-                                        this.save_tab(tab_id, true, cx);
-                                        this.focus_active_zone(w, cx);
-                                    }),
-                                )),
+                                .when(!prompt.save_in_flight, |row| {
+                                    row.child(self.render_small_button(
+                                        "modal-save",
+                                        "Guardar",
+                                        true,
+                                        false,
+                                        cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                                            this.tabs.cancel_close_prompt();
+                                            this.save_tab(tab_id, true, cx);
+                                            this.focus_active_zone(w, cx);
+                                        }),
+                                    ))
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -2685,6 +2847,12 @@ pub fn run_shell(options: ShellOptions) {
                             verify_backend.simulate_external_modification(&rel, "// Modificado externamente\n");
                             root.save_tab(active_id, false, cx);
                         }
+                        root.open_workspace_file(
+                            PathBuf::from("src/.nexo-save-1042-0/previous"),
+                            true,
+                            false,
+                            cx,
+                        );
                         log::info!(
                             target: "nexo_shell",
                             "auto_verify_exercise focus={:?} theme={} rows={} recoveries={} modal_opened={}",
@@ -2701,6 +2869,27 @@ pub fn run_shell(options: ShellOptions) {
                         .timer(Duration::from_millis(400))
                         .await;
                     let _ = verify_win.update(cx, |root, window, cx| {
+                        let mut recovery_readonly_ok = false;
+                        if let Some(rec_id) = root
+                            .tabs
+                            .find_by_path(Path::new("src/.nexo-save-1042-0/previous"))
+                            && let Some(rec_ed) = root.editors.get(&rec_id).cloned()
+                        {
+                            rec_ed.update(cx, |ed, _| {
+                                let before = ed.model.text().to_string();
+                                let ro = ed.model.is_read_only();
+                                let block_insert = ed.model.insert_text("hack").is_err();
+                                let block_ime =
+                                    ed.model.replace_and_mark_text_utf16(None, "x", None).is_err();
+                                ed.model.select_all();
+                                let can_copy = ed.model.selected_text().is_some();
+                                recovery_readonly_ok = ro
+                                    && block_insert
+                                    && block_ime
+                                    && can_copy
+                                    && ed.model.text() == before;
+                            });
+                        }
                         if let Some(readme_id) = root.tabs.find_by_path(Path::new("README.md")) {
                             root.tabs.activate(readme_id);
                             root.state.focus_zone = FocusZone::EditorArea;
@@ -2714,10 +2903,11 @@ pub fn run_shell(options: ShellOptions) {
                         });
                         log::info!(
                             target: "nexo_shell",
-                            "auto_verify_a012 tabs={} dirty_preserved={} conflict_detected={} recoveries={}",
+                            "auto_verify_a012 tabs={} dirty_preserved={} conflict_detected={} recovery_readonly_ok={} recoveries={}",
                             root.tabs.tabs.len(),
                             dirty_preserved,
                             conflict_detected,
+                            recovery_readonly_ok,
                             root.explorer.recovery_items.len()
                         );
                         cx.notify();

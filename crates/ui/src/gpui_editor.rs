@@ -120,6 +120,16 @@ impl EditorView {
         }
     }
 
+    pub fn new_read_only(initial_text: &str, theme: Theme, focus_handle: FocusHandle) -> Self {
+        Self {
+            model: EditorModel::from_text_read_only(initial_text),
+            theme,
+            focus_handle,
+            is_selecting: false,
+            last_snapshot: None,
+        }
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -145,25 +155,25 @@ impl EditorView {
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        if self.model.backspace().is_ok() {
+        if !self.model.is_read_only() && self.model.backspace().is_ok() {
             self.after_edit(cx);
         }
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        if self.model.delete().is_ok() {
+        if !self.model.is_read_only() && self.model.delete().is_ok() {
             self.after_edit(cx);
         }
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        if self.model.insert_newline().is_ok() {
+        if !self.model.is_read_only() && self.model.insert_newline().is_ok() {
             self.after_edit(cx);
         }
     }
 
     fn insert_tab(&mut self, _: &InsertTab, _: &mut Window, cx: &mut Context<Self>) {
-        if self.model.insert_tab().is_ok() {
+        if !self.model.is_read_only() && self.model.insert_tab().is_ok() {
             self.after_edit(cx);
         }
     }
@@ -284,6 +294,9 @@ impl EditorView {
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.is_read_only() {
+            return;
+        }
         if let Some(selected) = self.model.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
             if self.model.insert_text("").is_ok() {
@@ -293,6 +306,9 @@ impl EditorView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.model.is_read_only() {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             && self.model.insert_text(&text).is_ok()
         {
@@ -301,13 +317,13 @@ impl EditorView {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.model.undo().unwrap_or(false) {
+        if !self.model.is_read_only() && self.model.undo().unwrap_or(false) {
             self.after_edit(cx);
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.model.redo().unwrap_or(false) {
+        if !self.model.is_read_only() && self.model.redo().unwrap_or(false) {
             self.after_edit(cx);
         }
     }
@@ -407,6 +423,9 @@ impl EntityInputHandler for EditorView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.model.is_read_only() {
+            return None;
+        }
         self.model
             .marked_range()
             .map(|r| self.model.range_to_utf16(&r))
@@ -423,6 +442,9 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model.is_read_only() {
+            return;
+        }
         if self.model.replace_text_utf16(range_utf16, new_text).is_ok() {
             log::info!(
                 target: "nexo_editor",
@@ -444,6 +466,9 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model.is_read_only() {
+            return;
+        }
         if self
             .model
             .replace_and_mark_text_utf16(range_utf16, new_text, new_selected_range_utf16)

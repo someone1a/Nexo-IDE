@@ -48,12 +48,21 @@ pub struct EditorModel {
     head: usize,
     marked_range: Option<Range<usize>>,
     preferred_grapheme_col: Option<usize>,
+    read_only: bool,
     pub scroll_top_line: usize,
     pub scroll_x: f32,
 }
 
 impl EditorModel {
     pub fn from_text(text: &str) -> Self {
+        Self::build(text, false)
+    }
+
+    pub fn from_text_read_only(text: &str) -> Self {
+        Self::build(text, true)
+    }
+
+    fn build(text: &str, read_only: bool) -> Self {
         let buffer = DocumentBuffer::new(text);
         let history = EditHistory::new(buffer);
         let mut model = Self {
@@ -65,6 +74,7 @@ impl EditorModel {
             head: 0,
             marked_range: None,
             preferred_grapheme_col: None,
+            read_only,
             scroll_top_line: 0,
             scroll_x: 0.0,
         };
@@ -105,8 +115,19 @@ impl EditorModel {
         self.history.is_dirty()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn mark_saved(&mut self) -> Result<(), ServiceError> {
-        self.history.mark_saved(self.history.revision())
+        self.mark_saved_revision(self.history.revision())
+    }
+
+    pub fn mark_saved_revision(&mut self, expected: Revision) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        self.history.mark_saved(expected)
     }
 
     pub fn selection(&self) -> Selection {
@@ -336,6 +357,9 @@ impl EditorModel {
     }
 
     pub fn undo(&mut self) -> Result<bool, ServiceError> {
+        if self.read_only {
+            return Ok(false);
+        }
         let changed = self.history.undo()?;
         if changed {
             self.marked_range = None;
@@ -346,6 +370,9 @@ impl EditorModel {
     }
 
     pub fn redo(&mut self) -> Result<bool, ServiceError> {
+        if self.read_only {
+            return Ok(false);
+        }
         let changed = self.history.redo()?;
         if changed {
             self.marked_range = None;
@@ -360,6 +387,9 @@ impl EditorModel {
         range: Range<usize>,
         replacement: &str,
     ) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
         let expected = self.history.revision();
         let start = range.start;
         let edit = Edit {
@@ -441,6 +471,9 @@ impl EditorModel {
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
     ) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -656,5 +689,37 @@ mod tests {
         ed.replace_text_utf16(None, "漢字").unwrap();
         assert!(ed.marked_range().is_none());
         assert_eq!(ed.text(), "a🚀漢字b");
+    }
+
+    #[test]
+    fn read_only_model_blocks_mutations_and_ime_while_allowing_selection() {
+        let mut ed = EditorModel::from_text_read_only("Copia previa 🚀\nlinea 2");
+        assert!(ed.is_read_only());
+
+        assert_eq!(ed.insert_text("X"), Err(ServiceError::UnsupportedContent));
+        assert_eq!(ed.insert_newline(), Err(ServiceError::UnsupportedContent));
+        assert_eq!(ed.insert_tab(), Err(ServiceError::UnsupportedContent));
+        assert_eq!(
+            ed.replace_text_utf16(None, "paste"),
+            Err(ServiceError::UnsupportedContent)
+        );
+        assert_eq!(
+            ed.replace_and_mark_text_utf16(None, "漢", None),
+            Err(ServiceError::UnsupportedContent)
+        );
+        assert!(ed.marked_range().is_none());
+        ed.move_right(false);
+        assert_eq!(ed.backspace(), Err(ServiceError::UnsupportedContent));
+        assert_eq!(ed.delete(), Err(ServiceError::UnsupportedContent));
+        assert!(!ed.undo().unwrap());
+        assert!(!ed.redo().unwrap());
+
+        assert_eq!(ed.revision(), Revision(0));
+        assert!(!ed.is_dirty());
+        assert_eq!(ed.text(), "Copia previa 🚀\nlinea 2");
+
+        // Selection and copying remain fully functional
+        ed.select_all();
+        assert_eq!(ed.selected_text(), Some("Copia previa 🚀\nlinea 2"));
     }
 }
