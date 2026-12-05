@@ -1,5 +1,8 @@
 //! Application composition for restoring a workspace session.
 
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+pub mod desktop;
+
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};

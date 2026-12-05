@@ -3340,6 +3340,7 @@ dependencies = [
  "nexo-contracts",
  "nexo-editor-core",
  "nexo-settings",
+ "nexo-ui",
  "nexo-workspace",
  "tempfile",
 ]

@@ -4,11 +4,17 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[features]
+desktop = ["dep:nexo-ui"]
+
 [dependencies]
+nexo-contracts = { path = "../contracts" }
 nexo-editor-core = { path = "../editor-core" }
 nexo-settings = { path = "../settings" }
 nexo-workspace = { path = "../workspace" }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+nexo-ui = { path = "../ui", optional = true }
+
 [dev-dependencies]
-nexo-contracts = { path = "../contracts" }
 tempfile = "3"
