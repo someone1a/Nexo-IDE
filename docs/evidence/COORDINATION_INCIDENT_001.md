@@ -29,3 +29,20 @@ Sin un registro auténtico, usar la vía oficial: mantener A-012 en REVIEW mient
 Codex verificó los SHA-256 del respaldo y la referencia del bundle. El código de UI de HEAD y del árbol de trabajo coincide con 532b403. Pasaron cargo fmt --all -- --check y cargo test --locked --offline -p nexo-ui --lib en Windows MSVC. Pasaron 28 pruebas de UI, incluidas la exclusión bidireccional entre guardado y recarga, las revisiones numéricamente iguales en generaciones distintas, el cierre diferido con edición posterior, el descarte de respuestas fuera de orden y la protección de recuperación en solo lectura. Persiste el aviso conocido de proc-macro-error2. Esta comprobación verifica el código observado, no constituye aprobación de la entrega ni certifica el backend real.
 
 Antigravity debe cotejar 532b403 con su copia de trabajo, identificar los cambios legítimos y confirmar qué procesos y sesiones escriben sobre las rutas afectadas. Si el cotejo determina que no hay cambios adicionales, la validación contractual deberá cubrir exactamente el contenido preservado. Si hay diferencias, se incorporarán en una nueva entrega regular y se repetirán las pruebas afectadas. Mantener pendiente la revisión funcional en escritorio y la validación de archivos reales en las tareas de integración.
+
+## Verificación posterior
+
+En d0e17af no apareció un informe nuevo de cotejo de Antigravity en las fichas, la evidencia, las referencias locales o el árbol compartido. El informe del incidente y la evidencia previa a la intervención describen partes del contenido, pero no acreditan la procedencia de la entrega completa de 532b403. Se conserva la limitación de atribución del incidente.
+
+El código, los recursos, los manifiestos y Cargo.lock coinciden con 532b403. Cargo metadata bloqueada, offline y filtrada para Windows MSVC resolvió los seis miembros. Se verificaron nuevamente los SHA-256 del respaldo y el bundle. No hay reservas activas. La revisión definitiva y cualquier regularización esperan el cotejo verificable del propietario. A-012 sigue REVIEW y A-013 TODO. TRAE continúa excluido de escrituras e integración.
+
+## Mejoras futuras del protocolo
+
+Registrar estas mejoras para planificación posterior al MVP. La recuperación actual y las entregas del editor usan el protocolo vigente.
+
+- Validar automáticamente las transiciones de estado y sus dependencias. Exigir revisión identificada por commit y liberación de la reserva cuando corresponda.
+- Verificar obligatoriamente los hashes de cada entrega antes de aceptarla, incluidos archivos añadidos, eliminados y renombrados. Conservar un manifiesto verificable asociado al commit.
+- Detectar modificaciones directas del registro de reservas con un registro de operaciones verificable. Suspender nuevas reservas ante discrepancias y conservar la evidencia bajo bloqueo exclusivo.
+- Separar la identidad verificada del agente del rol autorizado para reservar, revisar, integrar y recuperar. No confiar únicamente en un nombre de agente aportado como argumento.
+- Mantener un historial auditable de operaciones administrativas con actor, autorización, estado anterior y posterior, commit y resultado. Excluir tokens y otros secretos del historial.
+- Añadir pruebas de recuperación ante alteraciones externas, pérdida o corrupción del registro, carreras y expiraciones. Usar repositorios desechables y comprobar que se preservan archivos e historial.

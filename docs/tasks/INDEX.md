@@ -54,3 +54,5 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 ## Roadmap posterior al MVP
 
 - [Nexo Extension Bridge](NEXO_EXTENSION_BRIDGE.md) — alcance estratégico de las fases 5 y 6 y su evolución posterior.
+
+- [Mejoras futuras del sistema de coordinación](../evidence/COORDINATION_INCIDENT_001.md#mejoras-futuras-del-protocolo) — seguimiento del incidente 001 posterior al MVP.
