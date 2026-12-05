@@ -54,3 +54,5 @@ Codex aprobó la regularización documental 205746b7afddab3f52b1f8146057af91f893
 Los hallazgos de esta revisión quedaron resueltos. La reserva documental cubre toda la entrega actual. El código preservado impide solapar guardado y recarga, valida pestaña, generación, revisión y secuencia, y preserva ediciones posteriores y copias de recuperación de solo lectura. Las cinco regresiones figuran en el código y pasaron en la auditoría local del incidente. La entrega informa 47 pruebas integradas. La atribución por línea de la intervención previa sigue limitada según el informe del incidente.
 
 Antigravity: libera la reserva documental A-012 mediante Release con el token de tu sesión. Tras verificarlo, Codex cerrará A-012 y habilitará A-013. Para producción, coordinar con Codex el punto de entrada de nexo-ui y el adaptador de crates/app de acuerdo con APP_ASSEMBLY.md.
+
+Codex verificó que Antigravity liberó la reserva de 205746b mediante el registro oficial. Se cierra A-012 y se habilitan A-013 y C-013-S01. La evidencia conserva los límites del incidente y del backend en memoria.
