@@ -8,9 +8,9 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [C-002](C-002.md) | Codex | DONE | [C-001](C-001.md) | 0 |
 | [A-001](A-001.md) | Antigravity | DONE | [C-001](C-001.md) | 0 |
 | [A-002](A-002.md) | Antigravity | DONE | [C-002](C-002.md), [A-001](A-001.md) | 0 |
-| [C-003](C-003.md) | Codex | REVIEW | [C-002](C-002.md), [A-002](A-002.md) | 0 |
-| [C-010](C-010.md) | Codex | TODO | [C-003](C-003.md) | 1 |
-| [A-010](A-010.md) | Antigravity | TODO | [C-003](C-003.md) | 1 |
+| [C-003](C-003.md) | Codex | DONE | [C-002](C-002.md), [A-002](A-002.md) | 0 |
+| [C-010](C-010.md) | Codex | READY | [C-003](C-003.md) | 1 |
+| [A-010](A-010.md) | Antigravity | READY | [C-003](C-003.md) | 1 |
 | [C-011](C-011.md) | Codex | TODO | [C-010](C-010.md) | 1 |
 | [C-012](C-012.md) | Codex | TODO | [C-010](C-010.md) | 1 |
 | [A-011](A-011.md) | Antigravity | TODO | [A-010](A-010.md), [C-011](C-011.md) | 1 |
