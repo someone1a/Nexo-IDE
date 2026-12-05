@@ -37,22 +37,25 @@ assets/            # A: iconos y recursos originales
 themes/            # A: temas
 Las crates se crean cuando una tarea las necesita; no generar docenas de módulos vacíos. ui consume contratos públicos, nunca internals. app ensambla servicios. El núcleo no depende de UI. El trabajo bloqueante no corre en el hilo gráfico. Comunicación por tipos Rust, canales acotados y eventos; cancelación, errores tipados y límites de recursos.
 3. Coordinación Git y generación de tareas
-Arranque (solo Codex)
-Si no hay repositorio, inicializarlo sin borrar archivos existentes. Si lo hay, inspeccionar estado y rama actual; no sobrescribir cambios del usuario. Crear AGENTS.md apuntando a este plan, y docs/tasks/ con un archivo por tarea del registro de la sección 5. Usar la plantilla de la sección 4. Generar docs/tasks/INDEX.md con ID, propietario, estado, dependencias y enlace. Crear los primeros contratos y un commit base local. No inventar un commit existente.
-Aislamiento
-Cada agente trabaja en un worktree y rama propios, creados desde el mismo commit base limpio. Ejemplo (ejecutar desde la raíz; adaptar nombres y rutas si existen):
-git worktree add -b agent/codex ../nexo-codex HEAD
-git worktree add -b agent/antigravity ../nexo-antigravity HEAD
-Usar ramas por tarea desde la rama de integración actualizada, con nombre task/C-010-descripcion o task/A-010-descripcion. No abrir dos tareas activas que editen los mismos archivos. No hacer force-push, reset destructivo ni resolver conflictos descartando trabajo ajeno. Codex es el único integrador de la rama principal local; las ramas de trabajo no se fusionan a sí mismas. Si las herramientas no comparten sistema de archivos, entregar commits por un remoto autorizado por el usuario; no presuponer acceso.
-Ciclo de cada agente
-1. Leer el plan, los contratos, el índice y los archivos de tareas del último commit integrado; comprobar git status.
-2. Elegir la primera tarea propia READY cuyas dependencias estén DONE en la rama integrada. Una tarea activa por agente. Cambiar su archivo a IN_PROGRESS en su rama, con commit base y rutas previstas.
-3. Implementar el cambio mínimo completo; escribir pruebas y documentación. Si se descubre trabajo nuevo, crear una propuesta C-NNN-S01 o A-NNN-S01 en docs/tasks/, con dependencias y propietario. No empezar trabajo fuera de alcance sin que Codex lo incorpore al índice; cambios sensibles requieren usuario.
-4. Ejecutar verificaciones relevantes. Registrar comandos, resultados, limitaciones y archivos modificados. Si falla una dependencia, marcar BLOCKED y describir el contrato o decisión requerida.
-5. Marcar REVIEW, realizar commit local feat(scope): descripción [ID] y dejar el hash del commit de implementación en el registro de entrega (no intentar insertar el hash de un commit dentro de sí mismo).
-6. Codex revisa el diff, valida contratos y ejecuta pruebas de integración. Las tareas de Codex también requieren revisión explícita: Antigravity puede revisar el diff y evidencias sin tocar archivos ajenos; si no está disponible, registrar revisión pendiente y no simular aprobación. Si la revisión falla, devolver a IN_PROGRESS con motivos.
-7. Codex integra commits aprobados, actualiza estado a DONE y regenera el índice en un commit de integración. Los agentes actualizan su base solo con árbol limpio. Repetir hasta agotar tareas desbloqueadas, alcanzar límite de sesión o requerir intervención real. No afirmar que existe ejecución automática en segundo plano.
-Estados: TODO (dependencias pendientes), READY, IN_PROGRESS, BLOCKED, REVIEW, DONE. Solo Codex actualiza el índice central; cada agente edita sus propias fichas. El integrador verifica que no haya dependencias circulares ni IDs duplicados. Los cambios a contratos compartidos requieren una ADR, revisión del consumidor y actualización de pruebas.
+Codex y Antigravity trabajan en la raíz principal C:\Users\carra\Desktop\Nexo-IDE sobre main. Cada agente abre su propia sesión en esa carpeta. No se crean worktrees, ramas por tarea ni copias de trabajo. Codex mantiene el índice con las 46 fichas del registro y el historial existente.
+
+Reservas y cambios simultáneos
+- Leer el plan, contratos, índice y fichas desde el último HEAD. Consultar tools/coordination.ps1 List para ver actividad local. La ficha versionada controla las dependencias y el registro local controla la exclusividad de edición.
+- Reservar la primera tarea propia READY cuyas dependencias estén DONE, con una lista de rutas exactas para toda escritura, incluida la evidencia. El sistema comprueba propietario, disponibilidad, cambios preexistentes y solapamientos, y reserva tarea y rutas en una sola operación. Una reserva activa por agente. Registrar base y rutas en la ficha al pasar a IN_PROGRESS. Ampliar la reserva antes de editar archivos adicionales.
+- Renovar la reserva antes de su vencimiento y dejar de escribir al perderla. Las reservas vencidas siguen excluyendo a otros agentes hasta recuperación explícita por Codex. Confirmar que el editor anterior se detuvo. Liberar solo si las rutas están limpias. Con cambios pendientes, preservar archivos, conservar propietario y rotar el token para recuperar la misma tarea.
+- Una tarea puede usar archivos compartidos en exclusiva. Codex coordina los manifiestos, lockfile, contratos, ADR y configuración común. Si Antigravity necesita modificar alguno, Codex registra el acuerdo y las rutas exactas antes de la reserva. Los cambios de contratos requieren ADR, revisión del consumidor y actualización de pruebas.
+- El script y los procedimientos de revisión y recuperación se describen en [docs/coordination.md](docs/coordination.md). Las reservas son una disciplina compartida, aplicada por el script para las operaciones de coordinación. Cada agente debe limitar las escrituras de sus editores, compiladores y formateadores a sus rutas.
+
+Git y entrega
+1. Implementar el cambio mínimo completo, documentar y ejecutar las verificaciones. No incorporar cambios fuera de alcance. Las propuestas nuevas conservan el esquema C-NNN-S01 o A-NNN-S01 y requieren incorporación al índice por Codex.
+2. Registrar comandos, resultados, limitaciones y archivos en docs/evidence/<ID>.md. Marcar REVIEW en la ficha y congelar la entrega con Submit. Registrar BLOCKED si una dependencia o el entorno impiden continuar.
+3. Solo Codex escribe en Git, bajo el bloqueo de coordinación y con el comando Commit. Se exige main e índice limpio y se incluyen únicamente rutas modificadas bajo esa reserva. El commit local usa feat(scope): descripción [ID] cuando corresponde. El hash se registra después. Ambos agentes pueden usar comandos Git de lectura.
+4. Quedan prohibidos durante el trabajo conjunto los cambios de rama, staging manual, merge, rebase, reset o restore del árbol, clean, force-push y otros cambios globales. Las operaciones excepcionales requieren detener ambas sesiones, verificar y preservar cambios, y coordinación expresa de Codex. No publicar ni usar un remoto sin autorización.
+5. Codex revisa el diff, contratos y pruebas de las tareas A. Las tareas de Codex requieren una revisión independiente explícita, normalmente de Antigravity. La revisión técnica de Codex sobre su trabajo se registra como tal. Ante observaciones, registrar motivos y devolver a IN_PROGRESS.
+6. Con la revisión aprobada, Codex usa una reserva ADMIN para los cambios de integración. Registra el hash de implementación, marca DONE, actualiza las fichas desbloqueadas y regenera el índice, en un commit de integración acotado. Mientras una tarea esté en REVIEW, sus dependientes siguen esperando. Repetir hasta agotar tareas disponibles o encontrar un bloqueo real.
+
+Estados: TODO (dependencias pendientes), READY, IN_PROGRESS, BLOCKED, REVIEW, DONE. Solo Codex actualiza el índice central y los estados integrados. Cada agente edita sus propias fichas durante una reserva. El integrador verifica que no haya dependencias circulares ni IDs duplicados.
+
 4. Plantilla de ficha (un archivo por tarea)
 # C-010 — Título
 - Owner: Codex
@@ -61,6 +64,7 @@ Estados: TODO (dependencias pendientes), READY, IN_PROGRESS, BLOCKED, REVIEW, DO
 - Depends on: C-001
 - Owned paths: crates/editor-core/**
 - Base commit: pendiente
+- Reserved paths: pendiente
 - Implementation commit: pendiente
 
 ## Objetivo
@@ -187,15 +191,17 @@ Archivo grande	abrir y navegar 10 MB sin congelación sostenida	fixture reproduc
 Si no se alcanza una meta, crear tarea de optimización con perfil y datos; no sacrificar corrección ni seguridad. Distinguir RAM del IDE de procesos hijos. No anunciar cifras hasta medirlas.
 8. Prompts de arranque para copiar
 Codex — arquitecto e integrador
-Lee PLAN_NEXO_IDE.md completo. Eres Codex, propietario C e integrador local. Inspecciona primero el repositorio y preserva cambios existentes. Ejecuta C-001: crea AGENTS.md, las fichas Markdown de TODAS las tareas del registro, INDEX.md y workspace mínimo verificable. Marca estados reales, crea commit base local y prepara instrucciones de worktree para Antigravity. Después selecciona la siguiente tarea C desbloqueada, implementa, prueba y entrega evidencias. No ejecutes tareas A ni inventes revisiones. No publiques ni hagas push sin permiso. Si una tarea depende de Antigravity, registra el bloqueo y trabaja en otra tarea C desbloqueada si existe. Sigue el ciclo del plan y reporta IDs, commits, pruebas y próximos pasos al terminar esta sesión.
+Lee PLAN_NEXO_IDE.md, AGENTS.md, docs/coordination.md y el índice. Trabaja en la carpeta principal. Eres propietario C y el único integrador local. Antes de editar, reserva una tarea propia READY y sus rutas exactas. Revisa entregas A y coordina la revisión independiente de entregas C. Centraliza los commits mediante el script. No publiques, no hagas push y no inventes aprobaciones. Reporta IDs, commits, evidencias y bloqueos.
+
 Antigravity — interfaz y experiencia
-Lee PLAN_NEXO_IDE.md, AGENTS.md y docs/tasks/INDEX.md desde el commit base integrado. Eres Antigravity, propietario A. Trabaja exclusivamente en tu worktree/ramas independientes. Selecciona la primera tarea A desbloqueada (inicialmente A-001 tras C-001). Respeta contratos publicados; si falta alguno, usa una propuesta o mock aislado solo cuando la tarea lo permita, sin declarar integrada la funcionalidad. Implementa UI nativa en Rust, sin HTML/CSS/JS como interfaz. Ejecuta pruebas, registra evidencia, marca REVIEW y entrega el commit a Codex. No edites crates de núcleo, manifests compartidos ni índice sin coordinación. Puedes revisar tareas C sin editar sus archivos. No publiques ni hagas push sin permiso. Reporta bloqueos reales y próxima tarea desbloqueada.
+Lee PLAN_NEXO_IDE.md, AGENTS.md, docs/coordination.md y el índice. Abre la misma carpeta principal y reserva tu primera tarea A READY con rutas exactas. Trabaja en UI nativa Rust. Renueva la reserva, registra evidencia y congela la entrega para Codex. Puedes revisar tareas C sin editar archivos ajenos. Coordina archivos compartidos con Codex y deja las operaciones Git de escritura al integrador.
+
 9. Entrega al final de cada sesión
 Agente:
 Tareas DONE (solo integradas):
 Tareas REVIEW (pendientes de integración):
 Tareas BLOCKED y causa:
-Commits / rama / worktree:
+Commits / reserva / rutas:
 Pruebas ejecutadas y resultados:
 Pruebas no ejecutadas y motivo:
 Cambios de contratos / ADR:
@@ -204,4 +210,4 @@ Decisiones que necesita el usuario:
 10. Orden inicial de ejecución
 Codex C-001 → Antigravity A-001 y Codex C-002 en paralelo (paths distintos) → Antigravity A-002 → Codex C-003 → Codex C-010 y Antigravity A-010 en paralelo. A partir de allí, el índice determina el orden. Priorizar cerrar la fase 1 con un ejecutable usable antes de IA, SSH o extensiones.
 
-El plan no instala agentes, no inicia sesiones externas y no constituye un scheduler. Las tareas se materializan cuando Codex ejecuta C-001. La ejecución conjunta requiere que el usuario abra ambos agentes en sus respectivos worktrees y que las entregas se integren. Un orquestador automático podría añadirse como tarea posterior, con autorización y una interfaz soportada por ambos agentes.
+El plan no instala agentes ni inicia sesiones externas. La ejecución conjunta requiere que el usuario abra ambos agentes en la carpeta principal y que respeten las reservas. El script no ejecuta tareas ni inicia un scheduler.

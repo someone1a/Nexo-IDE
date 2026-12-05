@@ -1,12 +1,10 @@
 # Nexo IDE
 
-Lee completo [el plan maestro](PLAN_NEXO_IDE.md), el [índice](docs/tasks/INDEX.md) y los [contratos](docs/contracts/README.md) del último commit integrado antes de tocar el repositorio. El plan define el alcance, la propiedad y los gates.
+Lee [el plan maestro](PLAN_NEXO_IDE.md), [la coordinación local](docs/coordination.md), el [índice](docs/tasks/INDEX.md) y los [contratos](docs/contracts/README.md) antes de modificar archivos.
 
-- Codex es propietario de arquitectura, núcleo, protocolos, seguridad, integración, pruebas y empaquetado. Solo Codex integra en `main`, actualiza el índice y modifica dependencias compartidas salvo coordinación expresa.
-- Antigravity es propietario de UI nativa, interacción, accesibilidad, UX, `crates/ui/`, `assets/` y `themes/`. Puede revisar cambios de Codex sin editar sus archivos.
-- Cada agente usa su worktree y una sola rama activa `task/<ID>-<descripcion>` desde la base integrada limpia. Comprueba `git status` y toma la primera ficha propia READY con todas sus dependencias DONE. Registra base y rutas previstas en la ficha al pasar a IN_PROGRESS.
-- Entrega pruebas ejecutadas, resultados y limitaciones en `docs/evidence/<ID>.md`. Marca REVIEW al entregar y registra el hash de implementación en un cambio posterior. Un agente distinto revisa los cambios de Codex. Solo Codex marca DONE después de aprobación e integración.
-- Los cambios de contratos compartidos requieren ADR, revisión del consumidor y pruebas actualizadas. UI consume interfaces públicas y el núcleo no depende de UI.
-- Preserva cambios ajenos. No hagas push, publiques releases, uses credenciales reales ni descartes cambios de otro agente. Registra bloqueos reales y propuestas nuevas según el plan.
-
-Consulta [la arquitectura inicial](docs/architecture.md) para preparar el trabajo paralelo.
+- Codex es propietario de arquitectura, núcleo, protocolos, seguridad, integración, pruebas y empaquetado. Solo Codex escribe en Git, integra en main y actualiza el índice.
+- Antigravity es propietario de UI nativa, interacción, accesibilidad, UX, `crates/ui/`, `assets/` y `themes/`. Puede revisar cambios de Codex sin editar los archivos de su entrega.
+- Ambos agentes trabajan en `C:\Users\carra\Desktop\Nexo-IDE` sobre `main`. Antes de toda escritura, ejecuta `tools/coordination.ps1 Reserve` para una tarea propia READY y sus rutas exactas. Usa `Extend` para nuevas rutas y `Renew` antes del vencimiento. Una reserva por agente. Si vence o pierdes el token, detén las escrituras y contacta a Codex.
+- Usa `List` para conocer las reservas y coordina manifiestos, lockfile, contratos y configuración compartida con Codex. Las pruebas y formateadores deben respetar las rutas reservadas.
+- Registra pruebas y resultados en `docs/evidence/<ID>.md`. Pon la ficha en REVIEW y congela la entrega con `Submit`. Codex realiza el commit acotado. Solo marca DONE tras revisión independiente cuando corresponda e integración.
+- Ambos agentes pueden usar Git de lectura. Cambios de rama, staging manual y operaciones globales quedan fuera del flujo concurrente. Preserva cambios ajenos. No publiques ni hagas push sin autorización.
