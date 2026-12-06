@@ -34,6 +34,19 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{NEXT_TEMP, WorkspaceFiles};
 
+/// Identity observed from the pinned parent during explorer preparation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExplorerDirectoryIdentity {
+    volume: u64,
+    file_id: [u8; 16],
+}
+
+struct InspectedEntry {
+    kind: Kind,
+    stamp: ExplorerEntryStamp,
+    parent: Option<ExplorerDirectoryIdentity>,
+}
+
 pub fn is_explorer_recovery_name(name: &OsStr) -> bool {
     name.to_string_lossy()
         .to_ascii_lowercase()
@@ -42,30 +55,94 @@ pub fn is_explorer_recovery_name(name: &OsStr) -> bool {
 
 impl WorkspaceFiles {
     pub fn inspect_explorer_entry(&self, path: &Path) -> Result<(Kind, ExplorerEntryStamp), Error> {
+        let entry = self.inspect_entry(path, false)?;
+        Ok((entry.kind, entry.stamp))
+    }
+
+    pub fn inspect_anchored_explorer_entry(
+        &self,
+        path: &Path,
+    ) -> Result<(Kind, ExplorerEntryStamp, ExplorerDirectoryIdentity), Error> {
+        let entry = self.inspect_entry(path, true)?;
+        Ok((
+            entry.kind,
+            entry.stamp,
+            entry.parent.ok_or(Error::Conflict)?,
+        ))
+    }
+
+    fn inspect_entry(&self, path: &Path, exact: bool) -> Result<InspectedEntry, Error> {
         let _guard = self
             .writes
             .lock()
             .map_err(|_| Error::Io(io::ErrorKind::Other))?;
         let (parent, name) = split_entry(path)?;
-        let anchors = pin_directory(&self.root, parent)?;
-        let file = open_entry(
-            anchors.last().unwrap(),
-            name,
-            &options(FILE_READ_ATTRIBUTES),
-        )?;
-        stamp(&file)
+        let anchors = pin_directory(&self.root, parent, exact)?;
+        let directory = anchors.last().unwrap();
+        let file = open_entry(directory, name, &options(FILE_READ_ATTRIBUTES), exact)?;
+        let parent = exact.then(|| directory_identity(directory)).transpose()?;
+        let (kind, stamp) = stamp(&file)?;
+        Ok(InspectedEntry {
+            kind,
+            stamp,
+            parent,
+        })
     }
 
-    pub fn mutate_explorer_entry(&self, operation: Operation) -> Result<ExplorerChange, Error> {
+    /// Prepare the parent of a Create operation. An empty path is the root.
+    pub fn inspect_explorer_parent(
+        &self,
+        parent: &Path,
+    ) -> Result<ExplorerDirectoryIdentity, Error> {
         let _guard = self
             .writes
             .lock()
             .map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        let anchors = pin_directory(&self.root, parent, true)?;
+        directory_identity(anchors.last().unwrap())
+    }
+
+    pub fn mutate_explorer_entry(&self, operation: Operation) -> Result<ExplorerChange, Error> {
+        self.mutate_entry(operation, None)
+    }
+
+    pub fn mutate_anchored_explorer_entry(
+        &self,
+        operation: Operation,
+        parent: ExplorerDirectoryIdentity,
+    ) -> Result<ExplorerChange, Error> {
+        self.mutate_entry(operation, Some(parent))
+    }
+
+    fn mutate_entry(
+        &self,
+        operation: Operation,
+        expected_parent: Option<ExplorerDirectoryIdentity>,
+    ) -> Result<ExplorerChange, Error> {
+        let _guard = self
+            .writes
+            .lock()
+            .map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        let exact = expected_parent.is_some();
+        let parent = match &operation {
+            Operation::Create { parent, .. } => parent,
+            Operation::Rename { target, .. } | Operation::Remove { target } => {
+                split_entry(&target.path)?.0
+            }
+        };
+        let anchors = pin_directory(&self.root, parent, exact).map_err(|error| match error {
+            Error::NotFound | Error::UnsupportedEntry if exact => Error::Conflict,
+            other => other,
+        })?;
+        let directory = anchors.last().unwrap();
+        if let Some(expected) = expected_parent
+            && directory_identity(directory)? != expected
+        {
+            return Err(Error::Conflict);
+        }
         match operation {
             Operation::Create { parent, name, kind } => {
                 validate_name(OsStr::new(&name))?;
-                let anchors = pin_directory(&self.root, &parent)?;
-                let directory = anchors.last().unwrap();
                 create_entry(directory, OsStr::new(&name), kind)?;
                 Ok(ExplorerChange::Created {
                     path: parent.join(name),
@@ -75,15 +152,9 @@ impl WorkspaceFiles {
             Operation::Rename { target, name } => {
                 validate_name(OsStr::new(&name))?;
                 let (parent, old_name) = split_entry(&target.path)?;
-                let anchors = pin_directory(&self.root, parent)?;
-                let file = checked_source(
-                    anchors.last().unwrap(),
-                    old_name,
-                    target.kind,
-                    &target.stamp,
-                )?;
+                let file = checked_source(directory, old_name, target.kind, &target.stamp, exact)?;
                 if old_name != OsStr::new(&name) {
-                    rename_without_replace(&file, anchors.last().unwrap(), OsStr::new(&name))?;
+                    rename_without_replace(&file, directory, OsStr::new(&name))?;
                 }
                 Ok(ExplorerChange::Renamed {
                     to: parent.join(name),
@@ -93,9 +164,7 @@ impl WorkspaceFiles {
             }
             Operation::Remove { target } => {
                 let (parent, name) = split_entry(&target.path)?;
-                let anchors = pin_directory(&self.root, parent)?;
-                let file =
-                    checked_source(anchors.last().unwrap(), name, target.kind, &target.stamp)?;
+                let file = checked_source(directory, name, target.kind, &target.stamp, exact)?;
                 // Preserve the entire entry with one handle-based operation. In
                 // particular, do not enumerate or traverse a directory subtree.
                 let recovery = format!(
@@ -103,7 +172,7 @@ impl WorkspaceFiles {
                     std::process::id(),
                     NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
                 );
-                rename_without_replace(&file, anchors.last().unwrap(), OsStr::new(&recovery))?;
+                rename_without_replace(&file, directory, OsStr::new(&recovery))?;
                 Ok(ExplorerChange::Removed {
                     recovery: parent.join(recovery),
                     path: target.path,
@@ -203,7 +272,7 @@ fn validate_name(name: &OsStr) -> Result<(), Error> {
     Ok(())
 }
 
-fn pin_directory(root: &Dir, path: &Path) -> Result<Vec<Dir>, Error> {
+fn pin_directory(root: &Dir, path: &Path, exact: bool) -> Result<Vec<Dir>, Error> {
     if path
         .components()
         .any(|part| !matches!(part, Component::Normal(_)))
@@ -223,6 +292,7 @@ fn pin_directory(root: &Dir, path: &Path) -> Result<Vec<Dir>, Error> {
             parent,
             name,
             &options(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES),
+            exact,
         )?;
         if entry_kind(&file)? != Kind::Directory {
             return Err(Error::UnsupportedEntry);
@@ -241,7 +311,12 @@ fn options(access: u32) -> OpenOptions {
     options
 }
 
-fn open_entry(parent: &Dir, name: &OsStr, options: &OpenOptions) -> Result<File, Error> {
+fn open_entry(
+    parent: &Dir,
+    name: &OsStr,
+    options: &OpenOptions,
+    exact: bool,
+) -> Result<File, Error> {
     let file = parent.open_with(name, options).map_err(map_io)?;
     entry_kind(&file)?;
     // Resolve DOS short-name aliases before accepting a visible entry.
@@ -250,7 +325,12 @@ fn open_entry(parent: &Dir, name: &OsStr, options: &OpenOptions) -> Result<File,
     if is_explorer_recovery_name(&actual) {
         return Err(Error::ProtectedPath);
     }
-    if !actual.eq_ignore_ascii_case(name) {
+    let matches = if exact {
+        actual == name
+    } else {
+        actual.eq_ignore_ascii_case(name)
+    };
+    if !matches {
         return Err(Error::Conflict);
     }
     Ok(file)
@@ -261,12 +341,14 @@ fn checked_source(
     name: &OsStr,
     kind: Kind,
     expected: &ExplorerEntryStamp,
+    exact: bool,
 ) -> Result<File, Error> {
     // Do not share writes or deletion while comparing the source and moving it.
     let file = open_entry(
         parent,
         name,
         options(DELETE | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ),
+        exact,
     )
     .map_err(|error| match error {
         Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
@@ -341,7 +423,21 @@ fn stamp(file: &File) -> Result<(Kind, ExplorerEntryStamp), Error> {
     ))
 }
 
-fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Result<T, Error> {
+fn directory_identity(directory: &Dir) -> Result<ExplorerDirectoryIdentity, Error> {
+    let id: FILE_ID_INFO = query(directory, FileIdInfo)?;
+    if id.FileId.Identifier == [0; 16] {
+        return Err(Error::UnsupportedEntry);
+    }
+    Ok(ExplorerDirectoryIdentity {
+        volume: id.VolumeSerialNumber,
+        file_id: id.FileId.Identifier,
+    })
+}
+
+fn query<T: Default>(
+    file: &impl AsRawHandle,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+) -> Result<T, Error> {
     let mut info = T::default();
     // SAFETY: callers pair the information class with its Windows C struct.
     // The buffer is initialized, writable, and lives through the call.
@@ -413,5 +509,142 @@ fn map_io(error: io::Error) -> Error {
         (_, io::ErrorKind::NotFound) => Error::NotFound,
         (_, io::ErrorKind::PermissionDenied) => Error::PermissionDenied,
         (_, kind) => Error::Io(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexo_contracts::explorer::ExplorerTarget;
+    use std::fs;
+
+    fn target(
+        workspace: &WorkspaceFiles,
+        path: &str,
+    ) -> (ExplorerTarget, ExplorerDirectoryIdentity) {
+        let path = PathBuf::from(path);
+        let (kind, stamp, parent) = workspace.inspect_anchored_explorer_entry(&path).unwrap();
+        (
+            ExplorerTarget {
+                workspace: nexo_contracts::WorkspaceId(1),
+                path,
+                kind,
+                stamp,
+            },
+            parent,
+        )
+    }
+
+    fn create(parent: &str, name: &str) -> Operation {
+        Operation::Create {
+            parent: parent.into(),
+            name: name.into(),
+            kind: Kind::File,
+        }
+    }
+
+    #[test]
+    fn rejects_parent_substitution_even_with_same_file_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        fs::write(root.join("src/nota.txt"), "original").unwrap();
+        fs::hard_link(root.join("src/nota.txt"), root.join("other/nota.txt")).unwrap();
+        let workspace = WorkspaceFiles::open(root).unwrap();
+        let (source, parent) = target(&workspace, "src/nota.txt");
+
+        fs::rename(root.join("src"), root.join("original")).unwrap();
+        fs::rename(root.join("other"), root.join("src")).unwrap();
+        let (replacement, new_parent) = target(&workspace, "src/nota.txt");
+        assert_eq!(replacement.stamp, source.stamp);
+        assert_ne!(new_parent, parent);
+        for operation in [
+            Operation::Rename {
+                target: source.clone(),
+                name: "changed.txt".into(),
+            },
+            Operation::Remove { target: source },
+            create("src", "new.txt"),
+        ] {
+            assert_eq!(
+                workspace.mutate_anchored_explorer_entry(operation, parent),
+                Err(Error::Conflict)
+            );
+        }
+        for directory in ["src", "original"] {
+            assert_eq!(fs::read_dir(root.join(directory)).unwrap().count(), 1);
+            assert_eq!(
+                fs::read(root.join(directory).join("nota.txt")).unwrap(),
+                b"original"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_external_parent_case_change_without_touching_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/nota.txt"), "original").unwrap();
+        let workspace = WorkspaceFiles::open(root).unwrap();
+        let (source, parent) = target(&workspace, "src/nota.txt");
+
+        fs::rename(root.join("src"), root.join("temporary")).unwrap();
+        fs::rename(root.join("temporary"), root.join("SRC")).unwrap();
+        let (_, current_parent) = target(&workspace, "SRC/nota.txt");
+        assert_eq!(current_parent, parent);
+        for operation in [
+            Operation::Rename {
+                target: source.clone(),
+                name: "changed.txt".into(),
+            },
+            Operation::Remove { target: source },
+            create("src", "new.txt"),
+        ] {
+            assert_eq!(
+                workspace.mutate_anchored_explorer_entry(operation, parent),
+                Err(Error::Conflict)
+            );
+        }
+        assert_eq!(
+            fs::read_dir(root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name(),
+            "SRC"
+        );
+        assert_eq!(fs::read_dir(root.join("SRC")).unwrap().count(), 1);
+        assert_eq!(fs::read(root.join("SRC/nota.txt")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn anchored_create_and_rename_never_replace_an_occupied_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("occupied.txt"), "destination").unwrap();
+        let workspace = WorkspaceFiles::open(root).unwrap();
+        let parent = workspace.inspect_explorer_parent(Path::new("")).unwrap();
+        workspace
+            .mutate_anchored_explorer_entry(create("", "source.txt"), parent)
+            .unwrap();
+        fs::write(root.join("source.txt"), "source").unwrap();
+        let (source, _) = target(&workspace, "source.txt");
+        for operation in [
+            create("", "occupied.txt"),
+            Operation::Rename {
+                target: source,
+                name: "occupied.txt".into(),
+            },
+        ] {
+            assert_eq!(
+                workspace.mutate_anchored_explorer_entry(operation, parent),
+                Err(Error::AlreadyExists)
+            );
+        }
+        assert_eq!(fs::read(root.join("source.txt")).unwrap(), b"source");
+        assert_eq!(fs::read(root.join("occupied.txt")).unwrap(), b"destination");
     }
 }
