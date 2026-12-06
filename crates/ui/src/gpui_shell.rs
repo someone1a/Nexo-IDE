@@ -14,6 +14,7 @@ use gpui::{
     PathPromptOptions, Pixels, Point, SharedString, Stateful, Window, WindowBounds, WindowOptions,
     actions, deferred, div, prelude::*, px, size, svg,
 };
+use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryKind};
 use nexo_contracts::{Revision, WorkspaceId};
 
 use crate::assets::{NexoAssets, icon_for_filename};
@@ -21,6 +22,13 @@ use crate::explorer::{
     ExplorerState, InMemoryWorkspaceBackend, OpenedWorkspaceFile, WorkspaceBackend,
     WorkspaceEntryKind, collect_workspace_file_paths, fetch_directory_snapshot,
     normalize_rel_display, path_is_inside_recovery,
+};
+use crate::explorer_mutations_ui::{
+    ActiveExplorerMutation, ExplorerDialogKind, ExplorerDialogState,
+    check_ambiguous_explorer_paths, check_ambiguous_explorer_rename,
+    describe_explorer_mutation_error, execute_explorer_mutation_batch,
+    format_explorer_batch_error_message, locks_path_or_case_ambiguous,
+    take_explorer_mutation_on_completion, validate_explorer_input,
 };
 use crate::gpui_editor::{EditorView, bind_editor_keys};
 use crate::palette::{
@@ -34,6 +42,7 @@ use crate::tabs::{
     DocumentSyncState, ReloadCompletionEffect, SaveCompletionEffect, TabId, TabManager,
     describe_service_error,
 };
+use crate::text_input::{NexoTextInput, bind_text_input_keys};
 use crate::theme::{Theme, ThemeId};
 
 actions!(
@@ -333,6 +342,7 @@ pub struct ShellRuntimeSnapshot {
     pub focus_zone: FocusZone,
     pub active_tab: Option<TabId>,
     pub persist_seq: u64,
+    pub explorer_mutation_in_flight: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -494,6 +504,11 @@ pub fn revalidate_workspace_switch(
             reason: "El workspace activo cambió antes de completar la operación.",
         };
     }
+    if runtime.explorer_mutation_in_flight {
+        return SwitchValidationResult::Invalidated {
+            reason: "Hay una mutación del explorador en curso; espera a que finalice.",
+        };
+    }
     if runtime.theme_id != auth.origin_theme
         || runtime.focus_zone != auth.origin_focus
         || runtime.active_tab != auth.origin_active_tab
@@ -572,7 +587,7 @@ impl ExitCoordinator {
         if self.authorized_to_quit {
             return ExitStep::QuitNow;
         }
-        if self.drain_in_flight {
+        if self.drain_in_flight || runtime.explorer_mutation_in_flight {
             return ExitStep::KeepOpen;
         }
         let (dirty_titles, _dirty_ids, saving_ids) = collect_unsaved_for_switch(tabs, |id| {
@@ -606,6 +621,9 @@ impl ExitCoordinator {
         tabs: &TabManager,
         inspect_editor: impl Fn(TabId) -> (Revision, bool),
     ) -> ExitStep {
+        if runtime.explorer_mutation_in_flight {
+            return ExitStep::KeepOpen;
+        }
         self.save_all_pending = false;
         self.prompt = None;
         self.authorization = Some(authorize_workspace_switch(
@@ -964,6 +982,7 @@ pub struct NexoShellView {
     switch_coord: WorkspaceSwitchCoordinator,
     explorer: ExplorerState,
     quick_open_files: Vec<PathBuf>,
+    quick_open_seq: u64,
     palette: PaletteState,
     switch_prompt: Option<WorkspaceSwitchPrompt>,
     exit_coord: ExitCoordinator,
@@ -973,6 +992,11 @@ pub struct NexoShellView {
     tabs: TabManager,
     editors: HashMap<TabId, Entity<EditorView>>,
     context_menu: Option<ContextMenuState>,
+    explorer_dialog: Option<ExplorerDialogState>,
+    explorer_op_seq: u64,
+    active_explorer_mutation: Option<ActiveExplorerMutation>,
+    explorer_dialog_focus: FocusHandle,
+    explorer_input: Entity<NexoTextInput>,
     status_notice: Option<String>,
     dragging: Option<DragSplitter>,
     resize_events: usize,
@@ -1021,6 +1045,15 @@ impl NexoShellView {
         }
         let theme = Theme::builtin(state.theme_id);
         let handles = ZoneFocusHandles::new(cx);
+        let explorer_input =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Escribe el nombre…", cx));
+        cx.observe(&explorer_input, |this: &mut Self, _, cx| {
+            if let Some(d) = this.explorer_dialog.as_mut() {
+                d.error = None;
+            }
+            cx.notify();
+        })
+        .detach();
         let initial_name = config
             .initial_backend
             .as_ref()
@@ -1040,6 +1073,7 @@ impl NexoShellView {
             switch_coord: WorkspaceSwitchCoordinator::new(),
             explorer,
             quick_open_files: Vec::new(),
+            quick_open_seq: 0,
             palette: PaletteState::default(),
             switch_prompt: None,
             exit_coord: ExitCoordinator::new(),
@@ -1049,6 +1083,11 @@ impl NexoShellView {
             tabs: TabManager::new(),
             editors: HashMap::new(),
             context_menu: None,
+            explorer_dialog: None,
+            explorer_op_seq: 0,
+            active_explorer_mutation: None,
+            explorer_dialog_focus: cx.focus_handle(),
+            explorer_input,
             status_notice: empty_notice,
             dragging: None,
             resize_events: 0,
@@ -1093,7 +1132,18 @@ impl NexoShellView {
             focus_zone: self.state.focus_zone,
             active_tab: self.tabs.active,
             persist_seq: self.persist_seq,
+            explorer_mutation_in_flight: self.active_explorer_mutation.is_some(),
         }
+    }
+
+    fn is_workspace_or_exit_transition_active(&self) -> bool {
+        self.switch_coord.pending_save_all_target.is_some()
+            || self.switch_coord.in_flight_open.is_some()
+            || self.switch_prompt.is_some()
+            || self.exit_coord.drain_in_flight
+            || self.exit_coord.save_all_pending
+            || self.exit_coord.authorized_to_quit
+            || self.exit_coord.prompt.is_some()
     }
 
     fn is_workspace_current(&self, expected: (WorkspaceId, u64)) -> bool {
@@ -1111,6 +1161,8 @@ impl NexoShellView {
         self.state.theme_id = theme_id;
         self.theme = Theme::builtin(theme_id);
         let next_theme = self.theme.clone();
+        self.explorer_input
+            .update(cx, |inp, cx| inp.set_theme(next_theme.clone(), cx));
         for editor in self.editors.values() {
             let cloned = next_theme.clone();
             editor.update(cx, |ed, cx| ed.set_theme(cloned, cx));
@@ -1238,6 +1290,15 @@ impl NexoShellView {
     fn request_app_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.context_menu = None;
         self.palette.close();
+        if self.active_explorer_mutation.is_some() {
+            self.status_notice = Some(
+                "Hay una mutación del explorador en curso; espera a que finalice antes de salir."
+                    .into(),
+            );
+            self.focus_active_zone(window, cx);
+            cx.notify();
+            return false;
+        }
         let runtime = self.runtime_snapshot();
         let editors = &self.editors;
         let step = self.exit_coord.request_exit(runtime, &self.tabs, |id| {
@@ -1264,7 +1325,10 @@ impl NexoShellView {
                 .get(&id)
                 .is_some_and(|ed| ed.read(cx).model.is_dirty())
         });
-        if !saving_ids.is_empty() || self.tabs.tabs.iter().any(|t| t.active_reload_seq.is_some()) {
+        if self.active_explorer_mutation.is_some()
+            || !saving_ids.is_empty()
+            || self.tabs.tabs.iter().any(|t| t.active_reload_seq.is_some())
+        {
             self.status_notice =
                 Some("Hay operaciones de disco en curso; espera antes de salir.".into());
             cx.notify();
@@ -1418,6 +1482,14 @@ impl NexoShellView {
     }
 
     fn focus_active_zone(&self, window: &mut Window, cx: &App) {
+        if let Some(dlg) = &self.explorer_dialog {
+            if dlg.is_text_input() {
+                window.focus(&self.explorer_input.read(cx).focus_handle(cx));
+            } else {
+                window.focus(&self.explorer_dialog_focus);
+            }
+            return;
+        }
         if self.exit_coord.prompt.is_some() || self.switch_prompt.is_some() {
             window.focus(&self.handles.modal);
             return;
@@ -1440,6 +1512,7 @@ impl NexoShellView {
             return;
         };
         let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        let dir_seq = self.explorer.begin_dir_refresh(&dir);
         self.explorer.loading_dir = Some(dir.clone());
         let task_dir = dir.clone();
         let task = cx
@@ -1452,12 +1525,21 @@ impl NexoShellView {
                 }
                 match result {
                     Ok((entries, recoveries)) => {
-                        view.explorer
-                            .apply_directory_listing(&dir, entries, recoveries);
+                        if !view
+                            .explorer
+                            .finish_dir_refresh(&dir, dir_seq, entries, recoveries)
+                        {
+                            return;
+                        }
                     }
                     Err(err) => {
-                        view.explorer.loading_dir = None;
-                        view.explorer.last_error = Some(describe_service_error(&err).to_string());
+                        if !view.explorer.fail_dir_refresh(
+                            &dir,
+                            dir_seq,
+                            describe_service_error(&err).to_string(),
+                        ) {
+                            return;
+                        }
                     }
                 }
                 cx.notify();
@@ -1467,6 +1549,8 @@ impl NexoShellView {
     }
 
     fn refresh_quick_open_index(&mut self, cx: &mut Context<Self>) {
+        self.quick_open_seq += 1;
+        let qo_seq = self.quick_open_seq;
         let Some(backend) = self.backend.clone() else {
             self.quick_open_files.clear();
             return;
@@ -1477,7 +1561,7 @@ impl NexoShellView {
         cx.spawn(async move |this, cx| {
             let files = task.await;
             let _ = this.update(cx, |view, cx| {
-                if !view.is_workspace_current(expected_ws) {
+                if !view.is_workspace_current(expected_ws) || qo_seq != view.quick_open_seq {
                     return;
                 }
                 view.quick_open_files = files;
@@ -1485,6 +1569,13 @@ impl NexoShellView {
             });
         })
         .detach();
+    }
+
+    fn is_path_blocked_by_explorer_mutation(&self, path: &Path) -> bool {
+        self.active_explorer_mutation.as_ref().is_some_and(|m| {
+            self.is_workspace_current(m.workspace)
+                && locks_path_or_case_ambiguous(&m.locked_paths, path)
+        })
     }
 
     fn mount_editor_tab(
@@ -1566,6 +1657,13 @@ impl NexoShellView {
         focus_editor: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.is_path_blocked_by_explorer_mutation(&rel) {
+            self.status_notice = Some(
+                "Operación del explorador en curso sobre esa ruta; espera a que termine.".into(),
+            );
+            cx.notify();
+            return;
+        }
         if let Some(existing) = self.tabs.find_by_path(&rel) {
             self.tabs.activate(existing);
             if focus_editor {
@@ -1583,6 +1681,11 @@ impl NexoShellView {
         };
         let expected_ws = (backend.workspace_id(), self.workspace_epoch);
 
+        if let Some(msg) = check_ambiguous_explorer_paths(&self.tabs, &rel) {
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        }
         let Some(open_seq) = self.tabs.begin_open(&rel) else {
             return;
         };
@@ -1638,6 +1741,16 @@ impl NexoShellView {
         let Some(editor) = self.editors.get(&tab_id).cloned() else {
             return;
         };
+        if let Some(rel) = self.tabs.tab(tab_id).and_then(|t| t.relative_path.as_ref())
+            && self.is_path_blocked_by_explorer_mutation(rel)
+        {
+            self.switch_coord.cancel_pending_save_all();
+            self.exit_coord.save_all_pending = false;
+            self.status_notice =
+                Some("Hay una mutación del explorador en curso sobre ese archivo.".into());
+            cx.notify();
+            return;
+        }
         let req = match editor.read_with(cx, |ed, _| {
             self.tabs.begin_save(tab_id, &ed.model, close_after)
         }) {
@@ -1751,6 +1864,14 @@ impl NexoShellView {
         let Some(editor) = self.editors.get(&tab_id).cloned() else {
             return;
         };
+        if let Some(rel) = self.tabs.tab(tab_id).and_then(|t| t.relative_path.as_ref())
+            && self.is_path_blocked_by_explorer_mutation(rel)
+        {
+            self.status_notice =
+                Some("Hay una mutación del explorador en curso sobre ese archivo.".into());
+            cx.notify();
+            return;
+        }
         let req = match editor.read_with(cx, |ed, _| self.tabs.begin_reload(tab_id, &ed.model)) {
             Ok(req) => req,
             Err(msg) => {
@@ -1898,6 +2019,14 @@ impl NexoShellView {
     }
 
     fn request_switch_workspace(&mut self, target_dir: PathBuf, cx: &mut Context<Self>) {
+        if self.active_explorer_mutation.is_some() {
+            self.status_notice = Some(
+                "Hay una mutación del explorador en curso; espera a que finalice antes de cambiar de carpeta."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let (dirty_titles, _dirty_ids, saving_ids) = collect_unsaved_for_switch(&self.tabs, |id| {
             self.editors
                 .get(&id)
@@ -1922,7 +2051,10 @@ impl NexoShellView {
                 .get(&id)
                 .is_some_and(|ed| ed.read(cx).model.is_dirty())
         });
-        if !saving_ids.is_empty() || self.tabs.tabs.iter().any(|t| t.active_reload_seq.is_some()) {
+        if self.active_explorer_mutation.is_some()
+            || !saving_ids.is_empty()
+            || self.tabs.tabs.iter().any(|t| t.active_reload_seq.is_some())
+        {
             self.status_notice = Some(
                 "Hay operaciones de disco en curso; espera a que finalicen antes de cambiar."
                     .into(),
@@ -1964,6 +2096,14 @@ impl NexoShellView {
         discard_authorized: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.active_explorer_mutation.is_some() {
+            self.status_notice = Some(
+                "Hay una mutación del explorador en curso; espera a que finalice antes de cambiar de carpeta."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(cb) = self.open_workspace_cb.clone() else {
             self.status_notice = Some("No hay adaptador de sistema de archivos conectado.".into());
             cx.notify();
@@ -2040,6 +2180,9 @@ impl NexoShellView {
 
     fn apply_loaded_workspace(&mut self, loaded: LoadedWorkspaceLaunch, cx: &mut Context<Self>) {
         self.workspace_epoch += 1;
+        self.explorer_op_seq += 1;
+        self.active_explorer_mutation = None;
+        self.explorer_dialog = None;
         let ws_name = loaded.backend.workspace_name().to_string();
         let ws_id = loaded.backend.workspace_id();
         self.backend = Some(loaded.backend);
@@ -2291,6 +2434,12 @@ impl NexoShellView {
             closed = true;
         }
         if self.context_menu.take().is_some() {
+            closed = true;
+        }
+        if let Some(dlg) = &self.explorer_dialog
+            && !dlg.busy
+        {
+            self.explorer_dialog = None;
             closed = true;
         }
         if self.tabs.close_prompt.is_some() {
@@ -2803,6 +2952,32 @@ impl NexoShellView {
             view == SidebarView::Explorer,
             |row| {
                 row.child(self.icon_toggle_button(
+                    "explorer-new-file",
+                    "icons/file.svg",
+                    false,
+                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                        let parent = this.explorer.target_parent_for_create();
+                        this.open_explorer_create_dialog(
+                            ExplorerDialogKind::CreateFile { parent },
+                            w,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(self.icon_toggle_button(
+                    "explorer-new-folder",
+                    "icons/folder.svg",
+                    false,
+                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                        let parent = this.explorer.target_parent_for_create();
+                        this.open_explorer_create_dialog(
+                            ExplorerDialogKind::CreateFolder { parent },
+                            w,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(self.icon_toggle_button(
                     "explorer-refresh",
                     "icons/refresh.svg",
                     false,
@@ -2816,6 +2991,16 @@ impl NexoShellView {
                             }
                         }
                         this.refresh_quick_open_index(cx);
+                        this.focus_active_zone(w, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(self.icon_toggle_button(
+                    "explorer-collapse-all",
+                    "icons/chevron-up.svg",
+                    false,
+                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                        this.explorer.collapse_all();
                         this.focus_active_zone(w, cx);
                         cx.notify();
                     }),
@@ -3049,6 +3234,7 @@ impl NexoShellView {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
                             this.explorer.selected_path = Some(ctx_path.clone());
                             this.context_menu = Some(ContextMenuState {
                                 position: ev.position,
@@ -4162,16 +4348,32 @@ impl NexoShellView {
             .border_color(t.border_strong.to_gpui())
             .flex()
             .flex_col()
-            .gap(px(2.));
+            .gap(px(2.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                }),
+            );
 
         match menu.target {
             ContextMenuTarget::ExplorerRow { path, kind } => {
                 let p_open = path.clone();
-                let p_refresh = if kind == WorkspaceEntryKind::Directory {
+                let p_parent = if kind == WorkspaceEntryKind::Directory {
                     path.clone()
                 } else {
                     path.parent().unwrap_or(Path::new("")).to_path_buf()
                 };
+                let p_new_file = p_parent.clone();
+                let p_new_dir = p_parent.clone();
+                let p_rename = path.clone();
+                let p_remove = path.clone();
                 let p_copy = path.clone();
                 list = list
                     .child(make_entry(
@@ -4187,16 +4389,52 @@ impl NexoShellView {
                         })),
                     ))
                     .child(make_entry(
-                        "ctx-refresh",
-                        "Recargar carpeta",
-                        Box::new(cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                        "ctx-new-file",
+                        "Nuevo archivo…",
+                        Box::new(cx.listener(move |this, _: &MouseUpEvent, w, cx| {
                             this.context_menu = None;
-                            this.refresh_explorer_dir(p_refresh.clone(), cx);
+                            this.open_explorer_create_dialog(
+                                ExplorerDialogKind::CreateFile {
+                                    parent: p_new_file.clone(),
+                                },
+                                w,
+                                cx,
+                            );
+                        })),
+                    ))
+                    .child(make_entry(
+                        "ctx-new-folder",
+                        "Nueva carpeta…",
+                        Box::new(cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                            this.context_menu = None;
+                            this.open_explorer_create_dialog(
+                                ExplorerDialogKind::CreateFolder {
+                                    parent: p_new_dir.clone(),
+                                },
+                                w,
+                                cx,
+                            );
+                        })),
+                    ))
+                    .child(make_entry(
+                        "ctx-rename",
+                        "Renombrar…",
+                        Box::new(cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                            this.context_menu = None;
+                            this.prepare_explorer_target_dialog(p_rename.clone(), false, w, cx);
+                        })),
+                    ))
+                    .child(make_entry(
+                        "ctx-remove",
+                        "Eliminar…",
+                        Box::new(cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                            this.context_menu = None;
+                            this.prepare_explorer_target_dialog(p_remove.clone(), true, w, cx);
                         })),
                     ))
                     .child(make_entry(
                         "ctx-copy-path",
-                        "Copiar ruta relativa",
+                        "Copiar ruta",
                         Box::new(cx.listener(move |this, _: &MouseUpEvent, _, cx| {
                             this.context_menu = None;
                             let rel = normalize_rel_display(&p_copy);
@@ -5059,6 +5297,722 @@ impl NexoShellView {
         )
     }
 
+    fn affected_dirty_or_inflight_message(&self, target: &Path, cx: &App) -> Option<String> {
+        if self.is_workspace_or_exit_transition_active() {
+            return Some(
+                "Hay un cambio de workspace o cierre de aplicación en curso; espera a que finalice."
+                    .into(),
+            );
+        }
+        if self.active_explorer_mutation.is_some() {
+            return Some("Espera a que finalice la mutación del explorador en curso.".into());
+        }
+        if let Some(msg) = check_ambiguous_explorer_paths(&self.tabs, target) {
+            return Some(msg);
+        }
+        if self.tabs.has_pending_open_matching(target) {
+            return Some(format!(
+                "Espera a que finalice la apertura pendiente en '{}'.",
+                normalize_rel_display(target)
+            ));
+        }
+        for tab in &self.tabs.tabs {
+            if tab.is_read_only_recovery {
+                continue;
+            }
+            let Some(rel) = tab.relative_path.as_ref() else {
+                continue;
+            };
+            if !TabManager::path_matches_or_descendant(rel, target) {
+                continue;
+            }
+            if tab.is_saving || tab.active_save_seq.is_some() || tab.active_reload_seq.is_some() {
+                return Some(format!(
+                    "Espera a que finalice la operación pendiente en '{}'.",
+                    normalize_rel_display(rel)
+                ));
+            }
+            if Self::inspect_editor_map(&self.editors, tab.id, cx).1 {
+                return Some(format!(
+                    "Guarda o descarta los cambios sin guardar en '{}' antes de continuar.",
+                    normalize_rel_display(rel)
+                ));
+            }
+        }
+        None
+    }
+
+    fn count_affected_tabs(&self, target: &Path) -> usize {
+        self.tabs
+            .tabs
+            .iter()
+            .filter(|t| {
+                !t.is_read_only_recovery
+                    && t.relative_path
+                        .as_ref()
+                        .is_some_and(|p| TabManager::path_matches_or_descendant(p, target))
+            })
+            .count()
+    }
+
+    fn open_explorer_create_dialog(
+        &mut self,
+        kind: ExplorerDialogKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_workspace_or_exit_transition_active() {
+            self.status_notice = Some(
+                "Hay un cambio de workspace o cierre de aplicación en curso; espera a que finalice."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.as_ref() else {
+            self.open_folder_dialog(window, cx);
+            return;
+        };
+        if backend.explorer_mutations().is_none() {
+            self.status_notice =
+                Some("El backend actual no soporta mutaciones del explorador.".into());
+            cx.notify();
+            return;
+        }
+        let state = ExplorerDialogState::new(kind);
+        let initial = state.input.clone();
+        self.explorer_input
+            .update(cx, |inp, cx| inp.set_text(initial, false, cx));
+        self.explorer_dialog = Some(state);
+        self.explorer_input.read(cx).focus_handle(cx).focus(window);
+        cx.notify();
+    }
+
+    fn prepare_explorer_target_dialog(
+        &mut self,
+        path: PathBuf,
+        is_remove: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if backend.explorer_mutations().is_none() {
+            self.status_notice =
+                Some("El backend actual no soporta mutaciones del explorador.".into());
+            cx.notify();
+            return;
+        }
+        if let Some(msg) = self.affected_dirty_or_inflight_message(&path, cx) {
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        }
+        self.explorer_op_seq += 1;
+        let op_seq = self.explorer_op_seq;
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        let inspect_path = path.clone();
+        let task = cx.background_spawn(async move {
+            let muts = backend.explorer_mutations().ok_or_else(|| {
+                "El backend actual no soporta mutaciones del explorador.".to_string()
+            })?;
+            muts.inspect_explorer_target(expected_ws.0, &inspect_path)
+                .map_err(|err| describe_explorer_mutation_error(&err))
+        });
+        let focus_handle = self.explorer_dialog_focus.clone();
+        let explorer_input = self.explorer_input.clone();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = cx.update(|app| {
+                let _ = window_handle.update(app, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if !view.is_workspace_current(expected_ws) || op_seq != view.explorer_op_seq
+                        {
+                            return;
+                        }
+                        match res {
+                            Ok(target) => {
+                                if let Some(msg) =
+                                    view.affected_dirty_or_inflight_message(&target.path, cx)
+                                {
+                                    view.status_notice = Some(msg);
+                                    cx.notify();
+                                    return;
+                                }
+                                let kind = if is_remove {
+                                    let affected_tabs = view.count_affected_tabs(&target.path);
+                                    ExplorerDialogKind::ConfirmRemove {
+                                        target,
+                                        affected_tabs,
+                                    }
+                                } else {
+                                    ExplorerDialogKind::Rename { target }
+                                };
+                                let state = ExplorerDialogState::new(kind);
+                                let is_text = state.is_text_input();
+                                let initial = state.input.clone();
+                                view.explorer_dialog = Some(state);
+                                if is_text {
+                                    explorer_input
+                                        .update(cx, |inp, cx| inp.set_text(initial, true, cx));
+                                    explorer_input.read(cx).focus_handle(cx).focus(window);
+                                } else {
+                                    focus_handle.focus(window);
+                                }
+                                cx.notify();
+                            }
+                            Err(msg) => {
+                                view.status_notice = Some(msg);
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_explorer_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_workspace_or_exit_transition_active() {
+            if let Some(d) = self.explorer_dialog.as_mut() {
+                d.error =
+                    Some("Hay un cambio de workspace o cierre de aplicación en curso.".into());
+            }
+            cx.notify();
+            return;
+        }
+        if self.active_explorer_mutation.is_some() {
+            if let Some(d) = self.explorer_dialog.as_mut() {
+                d.error = Some("Espera a que finalice la mutación del explorador en curso.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let live_input = self.explorer_input.read(cx).text().to_string();
+        let Some(dlg) = self.explorer_dialog.as_mut() else {
+            return;
+        };
+        if dlg.busy {
+            return;
+        }
+        if dlg.is_text_input() {
+            dlg.input = live_input;
+        }
+        let segments = match validate_explorer_input(&dlg.kind, &dlg.input) {
+            Ok(segs) => segs,
+            Err(msg) => {
+                dlg.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let kind = dlg.kind.clone();
+        match &kind {
+            ExplorerDialogKind::CreateFile { parent }
+            | ExplorerDialogKind::CreateFolder { parent } => {
+                let mut check_path = parent.clone();
+                if !check_path.as_os_str().is_empty()
+                    && let Some(msg) = check_ambiguous_explorer_paths(&self.tabs, &check_path)
+                {
+                    if let Some(d) = self.explorer_dialog.as_mut() {
+                        d.error = Some(msg);
+                    }
+                    cx.notify();
+                    return;
+                }
+                for seg in &segments {
+                    check_path = if check_path.as_os_str().is_empty() {
+                        PathBuf::from(seg)
+                    } else {
+                        check_path.join(seg)
+                    };
+                    if let Some(msg) = check_ambiguous_explorer_paths(&self.tabs, &check_path) {
+                        if let Some(d) = self.explorer_dialog.as_mut() {
+                            d.error = Some(msg);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            ExplorerDialogKind::Rename { target } => {
+                if let Some(msg) = self.affected_dirty_or_inflight_message(&target.path, cx) {
+                    if let Some(d) = self.explorer_dialog.as_mut() {
+                        d.error = Some(msg);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(new_name) = segments.first() {
+                    let parent = target.path.parent().unwrap_or(Path::new(""));
+                    let dest = if parent.as_os_str().is_empty() {
+                        PathBuf::from(new_name)
+                    } else {
+                        parent.join(new_name)
+                    };
+                    if let Some(msg) =
+                        check_ambiguous_explorer_rename(&self.tabs, &target.path, &dest)
+                    {
+                        if let Some(d) = self.explorer_dialog.as_mut() {
+                            d.error = Some(msg);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            ExplorerDialogKind::ConfirmRemove { target, .. } => {
+                if let Some(msg) = self.affected_dirty_or_inflight_message(&target.path, cx) {
+                    if let Some(d) = self.explorer_dialog.as_mut() {
+                        d.error = Some(msg);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.explorer_dialog = None;
+            cx.notify();
+            return;
+        };
+        if let Some(d) = self.explorer_dialog.as_mut() {
+            d.busy = true;
+            d.error = None;
+        }
+        self.explorer_op_seq += 1;
+        let op_seq = self.explorer_op_seq;
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+
+        let mut locked_paths = Vec::new();
+        let mut tab_snapshots = HashMap::new();
+        match &kind {
+            ExplorerDialogKind::CreateFile { parent }
+            | ExplorerDialogKind::CreateFolder { parent } => {
+                if let Some(first) = segments.first() {
+                    let p = if parent.as_os_str().is_empty() {
+                        PathBuf::from(first)
+                    } else {
+                        parent.join(first)
+                    };
+                    locked_paths.push(p);
+                }
+            }
+            ExplorerDialogKind::Rename { target } => {
+                locked_paths.push(target.path.clone());
+                if let Some(new_name) = segments.first() {
+                    let parent = target.path.parent().unwrap_or(Path::new(""));
+                    let dest = if parent.as_os_str().is_empty() {
+                        PathBuf::from(new_name)
+                    } else {
+                        parent.join(new_name)
+                    };
+                    locked_paths.push(dest);
+                }
+                for tab in &self.tabs.tabs {
+                    if !tab.is_read_only_recovery
+                        && tab.relative_path.as_ref().is_some_and(|p| {
+                            TabManager::path_matches_or_descendant(p, &target.path)
+                        })
+                    {
+                        let rev = Self::inspect_editor_map(&self.editors, tab.id, cx).0;
+                        tab_snapshots.insert(tab.id, (tab.model_generation, rev));
+                    }
+                }
+            }
+            ExplorerDialogKind::ConfirmRemove { target, .. } => {
+                locked_paths.push(target.path.clone());
+                for tab in &self.tabs.tabs {
+                    if !tab.is_read_only_recovery
+                        && tab.relative_path.as_ref().is_some_and(|p| {
+                            TabManager::path_matches_or_descendant(p, &target.path)
+                        })
+                    {
+                        let rev = Self::inspect_editor_map(&self.editors, tab.id, cx).0;
+                        tab_snapshots.insert(tab.id, (tab.model_generation, rev));
+                    }
+                }
+            }
+        }
+        self.active_explorer_mutation = Some(ActiveExplorerMutation {
+            workspace: expected_ws,
+            op_seq,
+            locked_paths,
+            tab_snapshots: tab_snapshots.clone(),
+        });
+        cx.notify();
+
+        let task = cx.background_spawn(async move {
+            let Some(muts) = backend.explorer_mutations() else {
+                return crate::explorer_mutations_ui::ExplorerBatchOutcome {
+                    created: Vec::new(),
+                    failed_path: None,
+                    final_result: Err(
+                        nexo_contracts::explorer::ExplorerMutationError::UnsupportedEntry,
+                    ),
+                };
+            };
+            execute_explorer_mutation_batch(muts, expected_ws.0, kind, segments)
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = cx.update(|app| {
+                let _ = window_handle.update(app, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        let current_ws = view.current_workspace_token();
+                        let Some(active) = take_explorer_mutation_on_completion(
+                            &mut view.active_explorer_mutation,
+                            current_ws,
+                            view.explorer_op_seq,
+                            expected_ws,
+                            op_seq,
+                        ) else {
+                            cx.notify();
+                            return;
+                        };
+                        let active_snapshots = active.tab_snapshots;
+                        match outcome.final_result {
+                            Ok(mutation_res) => {
+                                if outcome.created.len() > 1 {
+                                    let extra = outcome.created.len() - 1;
+                                    for partial in outcome.created.into_iter().take(extra) {
+                                        view.apply_explorer_mutation_result(
+                                            partial,
+                                            &active_snapshots,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                view.explorer_dialog = None;
+                                view.apply_explorer_mutation_result(
+                                    mutation_res,
+                                    &active_snapshots,
+                                    cx,
+                                );
+                                view.focus_active_zone(window, cx);
+                                cx.notify();
+                            }
+                            Err(ref err) => {
+                                let msg = format_explorer_batch_error_message(&outcome, err);
+                                let had_partial = !outcome.created.is_empty();
+                                for partial in outcome.created {
+                                    view.apply_explorer_mutation_result(
+                                        partial,
+                                        &active_snapshots,
+                                        cx,
+                                    );
+                                }
+                                if let Some(d) = view.explorer_dialog.as_mut() {
+                                    d.busy = false;
+                                    d.error = Some(msg.clone());
+                                }
+                                view.status_notice = Some(msg);
+                                if had_partial
+                                    || matches!(
+                                        err,
+                                        nexo_contracts::explorer::ExplorerMutationError::Conflict
+                                            | nexo_contracts::explorer::ExplorerMutationError::NotFound
+                                            | nexo_contracts::explorer::ExplorerMutationError::AlreadyExists
+                                    )
+                                {
+                                    view.refresh_explorer_dir(PathBuf::new(), cx);
+                                    view.refresh_quick_open_index(cx);
+                                }
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn apply_explorer_mutation_result(
+        &mut self,
+        res: nexo_contracts::explorer::ExplorerMutationResult,
+        tab_snapshots: &HashMap<TabId, (u64, Revision)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        if res.workspace != backend.workspace_id() {
+            return;
+        }
+        match res.change {
+            ExplorerChange::Created { path, kind } => {
+                self.explorer.invalidate_dir_and_descendants(&path);
+                self.explorer.expand_ancestors(&path);
+                let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
+                self.refresh_explorer_dir(PathBuf::new(), cx);
+                if !parent.as_os_str().is_empty() {
+                    self.refresh_explorer_dir(parent, cx);
+                }
+                self.refresh_quick_open_index(cx);
+                self.explorer.selected_path = Some(path.clone());
+                self.status_notice = Some(format!("Creado: {}", normalize_rel_display(&path)));
+                if kind == ExplorerEntryKind::File {
+                    self.open_workspace_file(path, false, false, cx);
+                }
+            }
+            ExplorerChange::Renamed { from, to, .. } => {
+                self.tabs.apply_explorer_rename_matching(&from, &to, |tab| {
+                    tab_snapshots
+                        .get(&tab.id)
+                        .is_some_and(|&(doc_gen, _)| tab.model_generation == doc_gen)
+                });
+                self.explorer.apply_rename(&from, &to);
+                let parent = to.parent().unwrap_or(Path::new("")).to_path_buf();
+                self.refresh_explorer_dir(parent, cx);
+                self.refresh_quick_open_index(cx);
+                self.schedule_persist_state(cx);
+                self.status_notice = Some(format!(
+                    "Renombrado: {} → {}",
+                    normalize_rel_display(&from),
+                    normalize_rel_display(&to)
+                ));
+            }
+            ExplorerChange::Removed { path, recovery, .. } => {
+                let (closed_ids, preserved) =
+                    self.tabs.close_clean_tabs_for_removed(&path, |tab| {
+                        if tab.is_saving
+                            || tab.active_save_seq.is_some()
+                            || tab.active_reload_seq.is_some()
+                        {
+                            return false;
+                        }
+                        let (live_rev, live_dirty) =
+                            Self::inspect_editor_map(&self.editors, tab.id, cx);
+                        if live_dirty {
+                            return false;
+                        }
+                        match tab_snapshots.get(&tab.id) {
+                            Some(&(doc_gen, rev)) => {
+                                tab.model_generation == doc_gen && live_rev == rev
+                            }
+                            None => false,
+                        }
+                    });
+                for id in closed_ids {
+                    self.editors.remove(&id);
+                }
+                self.explorer.apply_remove(&path);
+                let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
+                self.refresh_explorer_dir(parent, cx);
+                self.refresh_quick_open_index(cx);
+                self.schedule_persist_state(cx);
+                self.status_notice = Some(if preserved > 0 {
+                    format!(
+                        "Movido a recuperación local: {} (se conservaron {preserved} pestaña(s) con cambios posteriores sin guardar)",
+                        normalize_rel_display(&recovery)
+                    )
+                } else {
+                    format!(
+                        "Movido a recuperación local: {}",
+                        normalize_rel_display(&recovery)
+                    )
+                });
+            }
+        }
+    }
+
+    fn on_explorer_dialog_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dlg) = self.explorer_dialog.as_ref() else {
+            return;
+        };
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                if !dlg.busy {
+                    self.explorer_dialog = None;
+                    self.focus_active_zone(window, cx);
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                cx.stop_propagation();
+                self.confirm_explorer_dialog(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_explorer_dialog_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dlg = self.explorer_dialog.clone()?;
+        let t = &self.theme.tokens;
+        let is_remove = matches!(dlg.kind, ExplorerDialogKind::ConfirmRemove { .. });
+
+        let (title, subtitle, confirm_label) = match &dlg.kind {
+            ExplorerDialogKind::CreateFile { parent } => (
+                "Nuevo archivo",
+                format!(
+                    "Carpeta destino: {}",
+                    if parent.as_os_str().is_empty() {
+                        "/".into()
+                    } else {
+                        normalize_rel_display(parent)
+                    }
+                ),
+                "Crear archivo",
+            ),
+            ExplorerDialogKind::CreateFolder { parent } => (
+                "Nueva carpeta",
+                format!(
+                    "Carpeta destino: {} (admite rutas anidadas ej. assets/images)",
+                    if parent.as_os_str().is_empty() {
+                        "/".into()
+                    } else {
+                        normalize_rel_display(parent)
+                    }
+                ),
+                "Crear carpeta",
+            ),
+            ExplorerDialogKind::Rename { target } => (
+                "Renombrar entrada",
+                format!("Elemento actual: {}", normalize_rel_display(&target.path)),
+                "Renombrar",
+            ),
+            ExplorerDialogKind::ConfirmRemove {
+                target,
+                affected_tabs,
+            } => {
+                let scope = if target.kind == ExplorerEntryKind::Directory {
+                    "la carpeta y todo su subárbol"
+                } else {
+                    "el archivo"
+                };
+                let tabs_note = if *affected_tabs > 0 {
+                    format!(" Se cerrarán {affected_tabs} pestaña(s) abierta(s).")
+                } else {
+                    String::new()
+                };
+                (
+                    "Confirmar eliminación recuperable",
+                    format!(
+                        "Se moverá {scope} '{}' a recuperación local (.nexo-save-removed-*); no se borra permanentemente.{tabs_note}",
+                        normalize_rel_display(&target.path)
+                    ),
+                    "Mover a recuperación",
+                )
+            }
+        };
+
+        Some(
+            div()
+                .id("explorer-dialog-scrim")
+                .key_context("NexoExplorerDialog")
+                .track_focus(&self.explorer_dialog_focus)
+                .on_key_down(cx.listener(Self::on_explorer_dialog_key_down))
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full()
+                .bg(t.bg_scrim.to_gpui())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        this.focus_active_zone(w, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(460.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                this.focus_active_zone(w, cx);
+                            }),
+                        )
+                        .p(px(16.))
+                        .rounded(px(8.))
+                        .bg(t.bg_elevated.to_gpui())
+                        .border_1()
+                        .border_color(t.border_strong.to_gpui())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(t.fg_primary.to_gpui())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.fg_secondary.to_gpui())
+                                .child(subtitle),
+                        )
+                        .when(!is_remove, |card| card.child(self.explorer_input.clone()))
+                        .when_some(dlg.error.clone(), |card, err| {
+                            card.child(
+                                div()
+                                    .p(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(t.bg_canvas.to_gpui())
+                                    .border_1()
+                                    .border_color(t.status_danger.to_gpui())
+                                    .text_size(px(11.))
+                                    .text_color(t.status_danger.to_gpui())
+                                    .child(err),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(self.render_small_button(
+                                    "explorer-dlg-cancel",
+                                    "Cancelar",
+                                    false,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                        if let Some(d) = &this.explorer_dialog
+                                            && d.busy
+                                        {
+                                            return;
+                                        }
+                                        this.explorer_dialog = None;
+                                        this.focus_active_zone(w, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_small_button(
+                                    "explorer-dlg-confirm",
+                                    if dlg.busy {
+                                        "Procesando…"
+                                    } else {
+                                        confirm_label
+                                    },
+                                    !is_remove,
+                                    is_remove,
+                                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                        this.confirm_explorer_dialog(w, cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_splitter(&self, target: SplitterTarget, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme.tokens;
         let is_dragging = self.dragging.is_some_and(|d| d.target == target);
@@ -5197,6 +6151,7 @@ impl Render for NexoShellView {
             .child(self.render_status_bar(window, cx))
             .children(self.render_context_menu(cx))
             .children(self.render_palette_modal(cx))
+            .children(self.render_explorer_dialog_modal(cx))
             .children(self.render_switch_prompt_modal(cx))
             .children(self.render_exit_prompt_modal(cx))
             .children(self.render_close_prompt_modal(cx))
@@ -5290,6 +6245,7 @@ fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
     bind_editor_keys(cx);
+    bind_text_input_keys(cx);
 }
 
 /// Public production entrypoint injecting an optional real backend, initial session, folder-open
@@ -5621,6 +6577,7 @@ mod tests {
             focus_zone: FocusZone::EditorArea,
             active_tab: None,
             persist_seq: 0,
+            explorer_mutation_in_flight: false,
         }
     }
 
@@ -5982,6 +6939,7 @@ mod tests {
             focus_zone: FocusZone::EditorArea,
             active_tab: None,
             persist_seq: 1,
+            explorer_mutation_in_flight: false,
         };
 
         let mut coord = WorkspaceSwitchCoordinator::new();
@@ -6210,5 +7168,222 @@ mod tests {
             ExitStep::QuitNow
         );
         let _ = t1;
+    }
+
+    #[test]
+    fn deferred_removal_preserves_tab_edited_after_dispatch() {
+        let mut mgr = TabManager::new();
+        let (edited_id, _) = mgr.open_tab(
+            "main.js",
+            Some(PathBuf::from("js/main.js")),
+            Some("v1".into()),
+            false,
+        );
+        let (clean_id, _) = mgr.open_tab(
+            "util.js",
+            Some(PathBuf::from("js/util.js")),
+            Some("u1".into()),
+            false,
+        );
+        let mut ed_edited = EditorModel::from_text("v1");
+        let ed_clean = EditorModel::from_text("u1");
+
+        // Snapshot taken at dispatch time
+        let mut snapshots = HashMap::new();
+        snapshots.insert(
+            edited_id,
+            (
+                mgr.tab(edited_id).unwrap().model_generation,
+                ed_edited.revision(),
+            ),
+        );
+        snapshots.insert(
+            clean_id,
+            (
+                mgr.tab(clean_id).unwrap().model_generation,
+                ed_clean.revision(),
+            ),
+        );
+        let active_lock = ActiveExplorerMutation {
+            workspace: (WorkspaceId(1), 1),
+            op_seq: 1,
+            locked_paths: vec![PathBuf::from("js")],
+            tab_snapshots: snapshots.clone(),
+        };
+        assert!(crate::explorer_mutations_ui::locks_path(
+            &active_lock.locked_paths,
+            Path::new("js/main.js")
+        ));
+        assert!(locks_path_or_case_ambiguous(
+            &active_lock.locked_paths,
+            Path::new("JS/Main.js")
+        ));
+
+        // User edits `main.js` while worker is deferred
+        ed_edited.insert_text("edited ").unwrap();
+        mgr.set_dirty_status(edited_id, ed_edited.is_dirty());
+
+        // Worker completes with Removed("js")
+        let (closed, preserved) = mgr.close_clean_tabs_for_removed(Path::new("js"), |tab| {
+            let (live_rev, live_dirty) = if tab.id == edited_id {
+                (ed_edited.revision(), ed_edited.is_dirty())
+            } else {
+                (ed_clean.revision(), ed_clean.is_dirty())
+            };
+            if live_dirty || tab.is_saving {
+                return false;
+            }
+            snapshots
+                .get(&tab.id)
+                .is_some_and(|&(doc_gen, rev)| tab.model_generation == doc_gen && live_rev == rev)
+        });
+        assert_eq!(closed, vec![clean_id]);
+        assert_eq!(preserved, 1);
+        assert!(mgr.tab(edited_id).is_some());
+        assert!(mgr.tab(clean_id).is_none());
+        assert_eq!(ed_edited.text(), "edited v1");
+    }
+
+    #[test]
+    fn deferred_explorer_mutation_blocks_workspace_switch_ctrl_q_native_close_and_releases_stale_lock()
+     {
+        let mgr = TabManager::new();
+        let mut active_lock = Some(ActiveExplorerMutation {
+            workspace: (WorkspaceId(1), 1),
+            op_seq: 7,
+            locked_paths: vec![PathBuf::from("src")],
+            tab_snapshots: HashMap::new(),
+        });
+
+        // 1. Ctrl+O (WorkspaceSwitchCoordinator) started before mutation must be invalidated if a
+        // mutation is active when finish_open runs.
+        let mut switch_coord = WorkspaceSwitchCoordinator::new();
+        let seq =
+            switch_coord.start_open(PathBuf::from("other"), test_runtime(1), false, &mgr, |_| {
+                (Revision(0), false)
+            });
+        let runtime_with_mutation = ShellRuntimeSnapshot {
+            explorer_mutation_in_flight: true,
+            ..test_runtime(1)
+        };
+        let (_, validation) = switch_coord
+            .finish_open(seq, runtime_with_mutation, &mgr, |_| (Revision(0), false))
+            .unwrap();
+        assert!(matches!(
+            validation,
+            SwitchValidationResult::Invalidated { .. }
+        ));
+
+        // 2. Ctrl+Q and native window close (ExitCoordinator + fail_closed_close_result) must stay
+        // open while an explorer mutation is in flight, even when all tabs are clean.
+        let mut exit_coord = ExitCoordinator::new();
+        assert_eq!(
+            exit_coord.request_exit(runtime_with_mutation, &mgr, |_| (Revision(0), false)),
+            ExitStep::KeepOpen
+        );
+        assert_eq!(
+            exit_coord
+                .authorize_discard_and_exit(runtime_with_mutation, &mgr, |_| (Revision(0), false)),
+            ExitStep::KeepOpen
+        );
+        assert!(!fail_closed_close_result(Some(false)));
+
+        // If persist drain was already running when a mutation started, finish_drain rejects exit.
+        let mut drain_exit = ExitCoordinator::new();
+        assert_eq!(
+            drain_exit.request_exit(test_runtime(1), &mgr, |_| (Revision(0), false)),
+            ExitStep::StartPersistDrain {
+                discard_dirty: false
+            }
+        );
+        drain_exit.mark_drain_started(Some(1));
+        assert!(
+            drain_exit
+                .finish_drain(
+                    PersistDrainOutcome::Completed { error: None },
+                    runtime_with_mutation,
+                    &mgr,
+                    |_| (Revision(0), false),
+                )
+                .is_err()
+        );
+
+        // 3. Stale completion from previous workspace epoch must still release the lock owned by
+        // op_seq=7 without applying the mutation to the new workspace.
+        let resolved = take_explorer_mutation_on_completion(
+            &mut active_lock,
+            Some((WorkspaceId(2), 2)),
+            8,
+            (WorkspaceId(1), 1),
+            7,
+        );
+        assert!(resolved.is_none());
+        assert!(active_lock.is_none());
+
+        // 4. Exact current-generation rename application never touches tabs with another
+        // generation or different case.
+        let mut rename_mgr = TabManager::new();
+        let (exact_id, _) = rename_mgr.open_tab(
+            "nota.txt",
+            Some(PathBuf::from("sub/nota.txt")),
+            Some("a".into()),
+            false,
+        );
+        let (other_case_id, _) = rename_mgr.open_tab(
+            "NOTA.txt",
+            Some(PathBuf::from("sub/NOTA.txt")),
+            Some("b".into()),
+            false,
+        );
+        let mut rename_snaps = HashMap::new();
+        rename_snaps.insert(
+            exact_id,
+            (
+                rename_mgr.tab(exact_id).unwrap().model_generation + 1,
+                Revision(0),
+            ),
+        );
+        // Generation mismatch -> skipped
+        assert!(
+            rename_mgr
+                .apply_explorer_rename_matching(
+                    Path::new("sub/nota.txt"),
+                    Path::new("sub/nueva.txt"),
+                    |tab| rename_snaps
+                        .get(&tab.id)
+                        .is_some_and(|&(doc_gen, _)| tab.model_generation == doc_gen),
+                )
+                .is_empty()
+        );
+        // Matching generation -> updates only exact path
+        rename_snaps.insert(
+            exact_id,
+            (
+                rename_mgr.tab(exact_id).unwrap().model_generation,
+                Revision(0),
+            ),
+        );
+        assert_eq!(
+            rename_mgr.apply_explorer_rename_matching(
+                Path::new("sub/nota.txt"),
+                Path::new("sub/nueva.txt"),
+                |tab| rename_snaps
+                    .get(&tab.id)
+                    .is_some_and(|&(doc_gen, _)| tab.model_generation == doc_gen),
+            ),
+            vec![exact_id]
+        );
+        assert_eq!(
+            rename_mgr.tab(exact_id).unwrap().relative_path.as_deref(),
+            Some(Path::new("sub/nueva.txt"))
+        );
+        assert_eq!(
+            rename_mgr
+                .tab(other_case_id)
+                .unwrap()
+                .relative_path
+                .as_deref(),
+            Some(Path::new("sub/NOTA.txt"))
+        );
     }
 }

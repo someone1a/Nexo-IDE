@@ -14,9 +14,11 @@
 pub mod assets;
 pub mod editor;
 pub mod explorer;
+pub mod explorer_mutations_ui;
 pub mod gpui_editor;
 pub mod gpui_shell;
 pub mod palette;
 pub mod shell;
 pub mod tabs;
+pub mod text_input;
 pub mod theme;

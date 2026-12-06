@@ -163,7 +163,11 @@ impl TabManager {
     pub fn find_by_path(&self, rel: &Path) -> Option<TabId> {
         self.tabs
             .iter()
-            .find(|t| t.relative_path.as_deref() == Some(rel))
+            .find(|t| {
+                t.relative_path
+                    .as_deref()
+                    .is_some_and(|p| Self::paths_equal(p, rel))
+            })
             .map(|t| t.id)
     }
 
@@ -224,6 +228,13 @@ impl TabManager {
 
     pub fn cancel_pending_open(&mut self, path: &Path) {
         self.pending_opens.remove(path);
+    }
+
+    pub fn has_pending_open_matching(&self, target: &Path) -> bool {
+        self.pending_opens.keys().any(|p| {
+            Self::path_matches_or_descendant(p, target)
+                || Self::path_matches_or_descendant(target, p)
+        })
     }
 
     pub fn activate(&mut self, id: TabId) {
@@ -307,6 +318,192 @@ impl TabManager {
 
     pub fn cancel_close_prompt(&mut self) {
         self.close_prompt = None;
+    }
+
+    /// Exact component-wise equality. Never folds case so case-sensitive directories
+    /// on Windows and distinct Unicode entries are never conflated.
+    pub fn path_component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+        a == b
+    }
+
+    /// Returns `true` when `path` is not an exact match/descendant of `target`, but would
+    /// match or descend from `target` under case-insensitive folding (e.g. `nota.txt` vs `NOTA.txt`).
+    /// Used solely to detect potential case-ambiguity so the backend can verify real file identity.
+    pub fn path_or_descendant_case_ambiguous(path: &Path, target: &Path) -> bool {
+        if Self::path_matches_or_descendant(path, target) {
+            return false;
+        }
+        let mut p_comps = path
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir));
+        for t_comp in target
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+        {
+            let Some(p_comp) = p_comps.next() else {
+                return false;
+            };
+            let a = p_comp.as_os_str();
+            let b = t_comp.as_os_str();
+            if a != b && a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Collects any open tab `(Some(tab_id), path)` or pending open `(None, path)` whose path
+    /// is case-ambiguous with `target` (or a descendant/ancestor of it).
+    pub fn collect_case_ambiguous_entries(&self, target: &Path) -> Vec<(Option<TabId>, PathBuf)> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            if tab.is_read_only_recovery {
+                continue;
+            }
+            if let Some(rel) = tab.relative_path.as_ref()
+                && (Self::path_or_descendant_case_ambiguous(rel, target)
+                    || Self::path_or_descendant_case_ambiguous(target, rel))
+            {
+                out.push((Some(tab.id), rel.clone()));
+            }
+        }
+        for p in self.pending_opens.keys() {
+            if Self::path_or_descendant_case_ambiguous(p, target)
+                || Self::path_or_descendant_case_ambiguous(target, p)
+            {
+                out.push((None, p.clone()));
+            }
+        }
+        out
+    }
+
+    /// Exact component-wise path equality, respecting Windows Unicode case-insensitivity.
+    pub fn paths_equal(a: &Path, b: &Path) -> bool {
+        let mut a_comps = a
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir));
+        let mut b_comps = b
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir));
+        loop {
+            match (a_comps.next(), b_comps.next()) {
+                (None, None) => return true,
+                (Some(ca), Some(cb)) => {
+                    if !Self::path_component_eq(ca.as_os_str(), cb.as_os_str()) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Strips `prefix` from `path` component-wise, returning the remaining relative suffix.
+    pub fn strip_path_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
+        let mut p_comps = path
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir));
+        for t_comp in prefix
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+        {
+            let p_comp = p_comps.next()?;
+            if !Self::path_component_eq(p_comp.as_os_str(), t_comp.as_os_str()) {
+                return None;
+            }
+        }
+        let mut rest = PathBuf::new();
+        for comp in p_comps {
+            rest.push(comp);
+        }
+        Some(rest)
+    }
+
+    /// Component-wise path match (exact or descendant), respecting Windows Unicode case-insensitivity.
+    pub fn path_matches_or_descendant(path: &Path, target: &Path) -> bool {
+        Self::strip_path_prefix(path, target).is_some()
+    }
+
+    /// Updates open tab paths & titles after a confirmed explorer rename, preserving
+    /// buffer, generation, and sync state without conflating distinct case-sensitive entries.
+    pub fn apply_explorer_rename(&mut self, from: &Path, to: &Path) -> Vec<TabId> {
+        self.apply_explorer_rename_matching(from, to, |_| true)
+    }
+
+    /// Updates only exact-matching, current tabs satisfying `should_update` after a confirmed
+    /// explorer rename, preserving buffer, generation, and sync state.
+    pub fn apply_explorer_rename_matching<F>(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        should_update: F,
+    ) -> Vec<TabId>
+    where
+        F: Fn(&DocumentTab) -> bool,
+    {
+        let from_len = from.components().count();
+        let mut updated = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.is_read_only_recovery {
+                continue;
+            }
+            let Some(rel) = tab.relative_path.as_ref() else {
+                continue;
+            };
+            if !Self::path_matches_or_descendant(rel, from) || !should_update(tab) {
+                continue;
+            }
+            let mut new_path = to.to_path_buf();
+            for comp in rel.components().skip(from_len) {
+                new_path.push(comp);
+            }
+            tab.title = new_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| normalize_rel_display(&new_path));
+            tab.relative_path = Some(new_path);
+            updated.push(tab.id);
+        }
+        updated
+    }
+
+    /// Closes only matching tabs that satisfy `can_close` (e.g. clean and unchanged since dispatch),
+    /// returning `(closed_ids, preserved_count)`.
+    pub fn close_clean_tabs_for_removed<F>(
+        &mut self,
+        target: &Path,
+        can_close: F,
+    ) -> (Vec<TabId>, usize)
+    where
+        F: Fn(&DocumentTab) -> bool,
+    {
+        let mut to_close = Vec::new();
+        let mut preserved = 0usize;
+        for tab in &self.tabs {
+            if tab.is_read_only_recovery {
+                continue;
+            }
+            let Some(rel) = tab.relative_path.as_ref() else {
+                continue;
+            };
+            if !Self::path_matches_or_descendant(rel, target) {
+                continue;
+            }
+            if can_close(tab) {
+                to_close.push(tab.id);
+            } else {
+                preserved += 1;
+            }
+        }
+        for id in &to_close {
+            self.force_close(*id);
+        }
+        (to_close, preserved)
+    }
+
+    /// Closes tabs matching `target` or its descendants after a confirmed recoverable removal.
+    pub fn close_tabs_for_removed(&mut self, target: &Path) -> Vec<TabId> {
+        self.close_clean_tabs_for_removed(target, |_| true).0
     }
 
     pub fn begin_save(
@@ -1100,5 +1297,85 @@ mod tests {
         );
         assert_eq!(eff1, SaveCompletionEffect::IgnoredStale);
         assert_eq!(mgr.tab(t2).unwrap().baseline_text.as_deref(), Some("s2 v2"));
+    }
+
+    #[test]
+    fn unicode_paths_and_selective_removal_preserve_dirty_tabs() {
+        let mut mgr = TabManager::new();
+        let (dirty_id, _) = mgr.open_tab(
+            "Ítem.txt",
+            Some(PathBuf::from("Árbol/Ítem.txt")),
+            Some("v1".into()),
+            false,
+        );
+        mgr.set_dirty_status(dirty_id, true);
+        let (clean_id, _) = mgr.open_tab(
+            "otro.txt",
+            Some(PathBuf::from("Árbol/otro.txt")),
+            Some("ok".into()),
+            false,
+        );
+
+        assert!(!TabManager::path_matches_or_descendant(
+            Path::new("Árbol/Ítem.txt"),
+            Path::new("árbol")
+        ));
+        assert_eq!(mgr.find_by_path(Path::new("árbol/ítem.txt")), None);
+        assert_eq!(
+            mgr.find_by_path(Path::new("Árbol/Ítem.txt")),
+            Some(dirty_id)
+        );
+
+        let (closed, preserved) = mgr.close_clean_tabs_for_removed(Path::new("Árbol"), |t| {
+            t.sync_state != DocumentSyncState::Modified
+        });
+        assert_eq!(closed, vec![clean_id]);
+        assert_eq!(preserved, 1);
+        assert!(mgr.tab(dirty_id).is_some());
+        assert!(mgr.tab(clean_id).is_none());
+    }
+
+    #[test]
+    fn case_sensitive_pairs_are_never_conflated_across_find_rename_and_remove() {
+        let mut mgr = TabManager::new();
+        let (lower_id, created_lower) = mgr.open_tab(
+            "nota.txt",
+            Some(PathBuf::from("sub/nota.txt")),
+            Some("uno".into()),
+            false,
+        );
+        let (upper_id, created_upper) = mgr.open_tab(
+            "NOTA.txt",
+            Some(PathBuf::from("sub/NOTA.txt")),
+            Some("dos".into()),
+            false,
+        );
+        assert!(created_lower);
+        assert!(created_upper);
+        assert_ne!(lower_id, upper_id);
+        assert_eq!(mgr.find_by_path(Path::new("sub/nota.txt")), Some(lower_id));
+        assert_eq!(mgr.find_by_path(Path::new("sub/NOTA.txt")), Some(upper_id));
+        assert!(TabManager::path_or_descendant_case_ambiguous(
+            Path::new("sub/nota.txt"),
+            Path::new("sub/NOTA.txt")
+        ));
+
+        let renamed =
+            mgr.apply_explorer_rename(Path::new("sub/NOTA.txt"), Path::new("sub/otro.txt"));
+        assert_eq!(renamed, vec![upper_id]);
+        assert_eq!(
+            mgr.tab(lower_id).and_then(|t| t.relative_path.as_deref()),
+            Some(Path::new("sub/nota.txt"))
+        );
+        assert_eq!(
+            mgr.tab(upper_id).and_then(|t| t.relative_path.as_deref()),
+            Some(Path::new("sub/otro.txt"))
+        );
+
+        let (closed, preserved) =
+            mgr.close_clean_tabs_for_removed(Path::new("sub/otro.txt"), |_| true);
+        assert_eq!(closed, vec![upper_id]);
+        assert_eq!(preserved, 0);
+        assert!(mgr.tab(lower_id).is_some());
     }
 }

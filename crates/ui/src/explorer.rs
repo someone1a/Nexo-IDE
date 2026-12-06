@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use nexo_contracts::{ServiceError, WorkspaceId};
 
+use crate::tabs::TabManager;
+
 pub const RECOVERY_DIR_PREFIX: &str = ".nexo-save-";
 static NEXT_RECOVERY_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -87,6 +89,11 @@ pub trait WorkspaceBackend: Send + Sync {
         expected_baseline: &str,
         text: String,
     ) -> Result<SaveOutcome, SaveFailure>;
+
+    /// Optional C-022-S01 explorer mutations backend.
+    fn explorer_mutations(&self) -> Option<&dyn nexo_contracts::explorer::ExplorerMutations> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,6 +123,8 @@ pub struct ExplorerState {
     pub show_recovery: bool,
     pub loading_dir: Option<PathBuf>,
     pub last_error: Option<String>,
+    next_dir_seq: u64,
+    dir_refresh_seq: BTreeMap<PathBuf, u64>,
 }
 
 impl ExplorerState {
@@ -132,7 +141,80 @@ impl ExplorerState {
             show_recovery: false,
             loading_dir: None,
             last_error: None,
+            next_dir_seq: 0,
+            dir_refresh_seq: BTreeMap::new(),
         }
+    }
+
+    fn find_dir_seq_key(&self, dir: &Path) -> Option<PathBuf> {
+        self.dir_refresh_seq
+            .keys()
+            .find(|k| TabManager::paths_equal(k, dir))
+            .cloned()
+    }
+
+    pub fn begin_dir_refresh(&mut self, dir: &Path) -> u64 {
+        self.next_dir_seq += 1;
+        let seq = self.next_dir_seq;
+        let key = self
+            .find_dir_seq_key(dir)
+            .unwrap_or_else(|| dir.to_path_buf());
+        self.dir_refresh_seq.insert(key, seq);
+        seq
+    }
+
+    pub fn invalidate_dir_and_descendants(&mut self, target: &Path) {
+        self.next_dir_seq += 1;
+        let marker = self.next_dir_seq;
+        let parent = target.parent().unwrap_or(Path::new(""));
+        let keys: Vec<PathBuf> = self
+            .dir_refresh_seq
+            .keys()
+            .filter(|k| {
+                TabManager::path_matches_or_descendant(k, target)
+                    || TabManager::paths_equal(k, parent)
+            })
+            .cloned()
+            .collect();
+        for key in keys {
+            self.dir_refresh_seq.insert(key, marker);
+        }
+    }
+
+    pub fn finish_dir_refresh(
+        &mut self,
+        dir: &Path,
+        seq: u64,
+        entries: Vec<WorkspaceEntry>,
+        discovered_recoveries: Vec<RecoveryItem>,
+    ) -> bool {
+        let Some(key) = self.find_dir_seq_key(dir) else {
+            return false;
+        };
+        if self.dir_refresh_seq.get(&key) != Some(&seq) {
+            return false;
+        }
+        self.apply_directory_listing(&key, entries, discovered_recoveries);
+        true
+    }
+
+    /// Records a directory listing failure only when `seq` is still the latest request for `dir`.
+    pub fn fail_dir_refresh(&mut self, dir: &Path, seq: u64, err_msg: String) -> bool {
+        let Some(key) = self.find_dir_seq_key(dir) else {
+            return false;
+        };
+        if self.dir_refresh_seq.get(&key) != Some(&seq) {
+            return false;
+        }
+        if self
+            .loading_dir
+            .as_deref()
+            .is_some_and(|d| TabManager::paths_equal(d, &key))
+        {
+            self.loading_dir = None;
+        }
+        self.last_error = Some(err_msg);
+        true
     }
 
     pub fn is_expanded(&self, dir: &Path) -> bool {
@@ -180,6 +262,97 @@ impl ExplorerState {
             self.expanded_dirs.remove(dir);
             self.rebuild_visible_rows();
         }
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded_dirs.retain(|d| d.as_os_str().is_empty());
+        self.rebuild_visible_rows();
+    }
+
+    pub fn expand_ancestors(&mut self, rel: &Path) {
+        let mut cur = PathBuf::new();
+        if let Some(parent) = rel.parent() {
+            for comp in parent.components() {
+                cur.push(comp);
+                self.expanded_dirs.insert(cur.clone());
+            }
+        }
+        self.rebuild_visible_rows();
+    }
+
+    pub fn target_parent_for_create(&self) -> PathBuf {
+        match self.selected_row() {
+            Some(row) if row.kind == WorkspaceEntryKind::Directory => row.relative_path.clone(),
+            Some(row) => row
+                .relative_path
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_path_buf(),
+            None => PathBuf::new(),
+        }
+    }
+
+    pub fn apply_rename(&mut self, from: &Path, to: &Path) {
+        self.invalidate_dir_and_descendants(from);
+        let remap = |p: &Path| -> PathBuf {
+            if TabManager::paths_equal(p, from) {
+                to.to_path_buf()
+            } else if let Some(rest) = TabManager::strip_path_prefix(p, from) {
+                to.join(rest)
+            } else {
+                p.to_path_buf()
+            }
+        };
+        let old_expanded = std::mem::take(&mut self.expanded_dirs);
+        self.expanded_dirs = old_expanded.into_iter().map(|d| remap(&d)).collect();
+        if let Some(sel) = self.selected_path.take() {
+            self.selected_path = Some(remap(&sel));
+        }
+        let old_nodes = std::mem::take(&mut self.nodes_by_dir);
+        for (dir, mut entries) in old_nodes {
+            let new_dir = remap(&dir);
+            let parent_of_from = from.parent().unwrap_or(Path::new(""));
+            if TabManager::paths_equal(&dir, parent_of_from)
+                && let Some(new_name) = to.file_name().map(|n| n.to_string_lossy().into_owned())
+                && let Some(old_os) = from.file_name()
+            {
+                for entry in &mut entries {
+                    if TabManager::path_component_eq(std::ffi::OsStr::new(&entry.name), old_os) {
+                        entry.name = new_name.clone();
+                    }
+                }
+            }
+            self.nodes_by_dir.insert(new_dir, entries);
+        }
+        self.rebuild_visible_rows();
+    }
+
+    pub fn apply_remove(&mut self, target: &Path) {
+        self.invalidate_dir_and_descendants(target);
+        self.expanded_dirs
+            .retain(|d| !TabManager::path_matches_or_descendant(d, target));
+        if self
+            .selected_path
+            .as_ref()
+            .is_some_and(|s| TabManager::path_matches_or_descendant(s, target))
+        {
+            self.selected_path = None;
+        }
+        self.nodes_by_dir
+            .retain(|d, _| !TabManager::path_matches_or_descendant(d, target));
+        if let Some(parent) = target.parent()
+            && let Some(parent_key) = self
+                .nodes_by_dir
+                .keys()
+                .find(|k| TabManager::paths_equal(k, parent))
+                .cloned()
+            && let Some(entries) = self.nodes_by_dir.get_mut(&parent_key)
+            && let Some(name_os) = target.file_name()
+        {
+            entries
+                .retain(|e| !TabManager::path_component_eq(std::ffi::OsStr::new(&e.name), name_os));
+        }
+        self.rebuild_visible_rows();
     }
 
     pub fn expand_dir(&mut self, dir: &Path) {
@@ -781,5 +954,84 @@ mod tests {
         assert!(files.iter().all(|p| !path_is_inside_recovery(p)));
         assert!(files.iter().all(|p| !p.starts_with(".git")));
         assert!(!files.contains(&PathBuf::from("external-link")));
+    }
+
+    #[test]
+    fn out_of_order_dir_refresh_and_unicode_mutations_reject_stale_listings() {
+        let mut ex = ExplorerState::new("demo");
+        let seq_old = ex.begin_dir_refresh(Path::new(""));
+        let seq_new = ex.begin_dir_refresh(Path::new(""));
+        assert!(ex.finish_dir_refresh(
+            Path::new(""),
+            seq_new,
+            vec![WorkspaceEntry {
+                name: "Árbol".into(),
+                kind: WorkspaceEntryKind::Directory,
+            }],
+            Vec::new(),
+        ));
+        // Out-of-order older listing must be rejected
+        assert!(!ex.finish_dir_refresh(
+            Path::new(""),
+            seq_old,
+            vec![WorkspaceEntry {
+                name: "Obsoleto.txt".into(),
+                kind: WorkspaceEntryKind::File,
+            }],
+            Vec::new(),
+        ));
+        assert!(ex.visible_rows.iter().any(|r| r.name == "Árbol"));
+        assert!(!ex.visible_rows.iter().any(|r| r.name == "Obsoleto.txt"));
+
+        // Pre-mutation listing invalidated by remove/rename (exact case match)
+        let seq_before_remove = ex.begin_dir_refresh(Path::new(""));
+        ex.apply_remove(Path::new("árbol"));
+        assert!(ex.visible_rows.iter().any(|r| r.name == "Árbol"));
+        ex.apply_remove(Path::new("Árbol"));
+        assert!(!ex.finish_dir_refresh(
+            Path::new(""),
+            seq_before_remove,
+            vec![WorkspaceEntry {
+                name: "Árbol".into(),
+                kind: WorkspaceEntryKind::Directory,
+            }],
+            Vec::new(),
+        ));
+        assert!(!ex.visible_rows.iter().any(|r| r.name == "Árbol"));
+    }
+
+    #[test]
+    fn out_of_order_dir_refresh_error_ignores_stale_failure_and_keeps_case_keys_distinct() {
+        let mut ex = ExplorerState::new("demo");
+        let seq_old = ex.begin_dir_refresh(Path::new("Dir"));
+        ex.loading_dir = Some(PathBuf::from("Dir"));
+        let seq_new = ex.begin_dir_refresh(Path::new("Dir"));
+        let seq_lower = ex.begin_dir_refresh(Path::new("dir"));
+        assert_ne!(seq_new, seq_lower);
+
+        // Newer request completes first
+        assert!(ex.finish_dir_refresh(
+            Path::new("Dir"),
+            seq_new,
+            vec![WorkspaceEntry {
+                name: "nuevo.txt".into(),
+                kind: WorkspaceEntryKind::File,
+            }],
+            Vec::new(),
+        ));
+        assert!(ex.loading_dir.is_none());
+        assert!(ex.last_error.is_none());
+
+        // Stale failure from seq_old arrives later and must be ignored without setting last_error
+        ex.loading_dir = Some(PathBuf::from("Dir"));
+        assert!(!ex.fail_dir_refresh(Path::new("Dir"), seq_old, "Error obsoleto".into()));
+        assert_eq!(ex.loading_dir.as_deref(), Some(Path::new("Dir")));
+        assert!(ex.last_error.is_none());
+
+        // Current failure on distinct lowercase key "dir" is accepted independently
+        ex.loading_dir = Some(PathBuf::from("dir"));
+        assert!(ex.fail_dir_refresh(Path::new("dir"), seq_lower, "Fallo en dir".into()));
+        assert!(ex.loading_dir.is_none());
+        assert_eq!(ex.last_error.as_deref(), Some("Fallo en dir"));
     }
 }

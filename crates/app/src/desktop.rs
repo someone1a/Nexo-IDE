@@ -113,6 +113,9 @@ impl WorkspaceBackend for DesktopWorkspace {
 
     fn read(&self, relative: &Path) -> Result<OpenedWorkspaceFile, ServiceError> {
         let file = self.files.read(relative)?;
+        if verify_exact_effective_path(&self.files, relative).is_err() {
+            return Err(ServiceError::ExternalModification);
+        }
         Ok(OpenedWorkspaceFile {
             relative_path: relative.to_owned(),
             text: file.text().to_owned(),
@@ -138,6 +141,9 @@ impl WorkspaceBackend for DesktopWorkspace {
             | ServiceError::ResourceLimit => failure(ServiceError::ExternalModification),
             other => failure(other),
         })?;
+        if verify_exact_effective_path(&self.files, relative).is_err() {
+            return Err(failure(ServiceError::ExternalModification));
+        }
         if file.text() != expected_baseline {
             return Err(failure(ServiceError::ExternalModification));
         }
@@ -151,6 +157,33 @@ impl WorkspaceBackend for DesktopWorkspace {
             recovery,
         })
     }
+
+    fn explorer_mutations(&self) -> Option<&dyn ExplorerMutations> {
+        Some(self)
+    }
+}
+
+fn verify_exact_effective_path(
+    files: &WorkspaceFiles,
+    path: &Path,
+) -> Result<(), ExplorerMutationError> {
+    let mut dir = PathBuf::new();
+    for comp in path.components() {
+        let std::path::Component::Normal(name) = comp else {
+            return Err(ExplorerMutationError::OutsideWorkspace);
+        };
+        let entries = files.entries(&dir).map_err(|err| match err {
+            ServiceError::NotFound => ExplorerMutationError::NotFound,
+            ServiceError::OutsideWorkspace => ExplorerMutationError::OutsideWorkspace,
+            ServiceError::Io(kind) => ExplorerMutationError::Io(kind),
+            _ => ExplorerMutationError::Conflict,
+        })?;
+        if !entries.iter().any(|e| e.name == name) {
+            return Err(ExplorerMutationError::Conflict);
+        }
+        dir.push(name);
+    }
+    Ok(())
 }
 
 impl ExplorerMutations for DesktopWorkspace {
@@ -163,6 +196,7 @@ impl ExplorerMutations for DesktopWorkspace {
             return Err(ExplorerMutationError::WrongWorkspace);
         }
         let (kind, stamp) = self.files.inspect_explorer_entry(path)?;
+        verify_exact_effective_path(&self.files, path)?;
         Ok(ExplorerTarget {
             workspace,
             path: path.to_owned(),
@@ -185,6 +219,21 @@ impl ExplorerMutations for DesktopWorkspace {
             }
         {
             return Err(ExplorerMutationError::WrongWorkspace);
+        }
+        match &operation {
+            ExplorerMutation::Create { parent, .. } => {
+                if !parent.as_os_str().is_empty() {
+                    self.files.inspect_explorer_entry(parent)?;
+                    verify_exact_effective_path(&self.files, parent)?;
+                }
+            }
+            ExplorerMutation::Rename { target, .. } | ExplorerMutation::Remove { target } => {
+                let (live_kind, live_stamp) = self.files.inspect_explorer_entry(&target.path)?;
+                if live_kind != target.kind || live_stamp != target.stamp {
+                    return Err(ExplorerMutationError::Conflict);
+                }
+                verify_exact_effective_path(&self.files, &target.path)?;
+            }
         }
         let change = self.files.mutate_explorer_entry(operation)?;
         Ok(ExplorerMutationResult { workspace, change })
