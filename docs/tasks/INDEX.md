@@ -25,7 +25,7 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [C-021](C-021.md) | Codex | READY | [C-014](C-014.md) | 2 |
 | [A-021](A-021.md) | Antigravity | TODO | [C-021](C-021.md), [A-020](A-020.md) | 2 |
 | [C-022](C-022.md) | Codex | READY | [C-014](C-014.md) | 2 |
-| [C-022-S01](C-022-S01.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [C-022-S01](C-022-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [A-022-S01](A-022-S01.md) | Antigravity | TODO | [C-022-S01](C-022-S01.md) | 2 |
 | [A-022](A-022.md) | Antigravity | TODO | [A-021](A-021.md), [C-022](C-022.md) | 2 |
 | [C-023](C-023.md) | Codex | TODO | [A-022](A-022.md) | 2 |
@@ -56,6 +56,8 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [C-062](C-062.md) | Codex | TODO | [C-061](C-061.md) | 6 |
 
 ## Roadmap posterior al MVP
+
+- [Developer Preview 0.1.0](DEVELOPER_PREVIEW_010.md) — hito de distribución privada para Windows x64.
 
 - [Nexo Extension Bridge](NEXO_EXTENSION_BRIDGE.md) — alcance estratégico de las fases 5 y 6 y su evolución posterior.
 
