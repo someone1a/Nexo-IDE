@@ -47,6 +47,12 @@ Registrar estas mejoras para planificación posterior al MVP. La recuperación a
 - Mantener un historial auditable de operaciones administrativas con actor, autorización, estado anterior y posterior, commit y resultado. Excluir tokens y otros secretos del historial.
 - Añadir pruebas de recuperación ante alteraciones externas, pérdida o corrupción del registro, carreras y expiraciones. Usar repositorios desechables y comprobar que se preservan archivos e historial.
 
+### Renovación de reservas y custodia del token
+
+Evaluar una sesión de renovación explícita que reutilice Renew, con aviso previo al vencimiento y salida visible ante un fallo. Para trabajo extenso, usar por ahora una duración explícita de 240 minutos dentro del límite oficial de 480, con renovación antes de los últimos 30 minutos. Conservar el valor predeterminado para tareas cortas mientras se miden vencimientos y tiempo de recuperación. Una duración excesiva prolonga la exclusión de rutas cuando una sesión desaparece.
+
+La propuesta debe ligar renovación a la sesión propietaria, detenerla al terminar o perder autorización, conservar el token cifrado en el almacén local del usuario y evitar renovaciones indefinidas de sesiones inactivas. Probar reinicio del propietario, token perdido, expiración durante herramientas activas, cambios después de Submit y carreras con Recover. Mantener el control de propietario, la exclusividad y el cese confirmado. Esta mejora es independiente de A-022-S01 y no cambia el protocolo vigente.
+
 ## Cotejo de Antigravity y reapertura documental
 
 El usuario transmitió el cotejo de solo lectura de Antigravity sobre d0e17af y 532b403. Antigravity informó árbol limpio, ausencia de reservas y procesos pendientes, y concordancia SHA-256 de editor.rs y gpui_editor.rs con sus respaldos locales. El cotejo confirma exclusión mutua de guardado y recarga, identidad por pestaña, generación, revisión y secuencia, rechazo de respuestas obsoletas y recuperación de solo lectura. Identificó como diferencia pendiente el registro documental de la entrega.
