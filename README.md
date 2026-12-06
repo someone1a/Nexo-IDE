@@ -2,6 +2,7 @@
 
 ![Logotipo de Nexo IDE](assets/logo.png)   
 # Nexo IDE
+**English** | [Español 🇦🇷](README.es.md)
 
 **A native code editor built in Rust.**
 
