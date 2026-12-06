@@ -1,0 +1,417 @@
+//! Windows explorer mutations on handles confined to the workspace.
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::io;
+use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
+
+use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
+use nexo_contracts::explorer::{
+    ExplorerChange, ExplorerEntryKind as Kind, ExplorerEntryStamp, ExplorerMutation as Operation,
+    ExplorerMutationError as Error,
+};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_RENAME_INFORMATION,
+    FileRenameInformation, NtCreateFile, NtSetInformationFile,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_REPARSE_POINT_ENCOUNTERED, ERROR_STOPPED_ON_SYMLINK, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileIdInfo,
+    FileStandardInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+use super::{NEXT_TEMP, WorkspaceFiles};
+
+pub fn is_explorer_recovery_name(name: &OsStr) -> bool {
+    name.to_string_lossy()
+        .to_ascii_lowercase()
+        .starts_with(".nexo-save-")
+}
+
+impl WorkspaceFiles {
+    pub fn inspect_explorer_entry(&self, path: &Path) -> Result<(Kind, ExplorerEntryStamp), Error> {
+        let _guard = self
+            .writes
+            .lock()
+            .map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        let (parent, name) = split_entry(path)?;
+        let anchors = pin_directory(&self.root, parent)?;
+        let file = open_entry(
+            anchors.last().unwrap(),
+            name,
+            &options(FILE_READ_ATTRIBUTES),
+        )?;
+        stamp(&file)
+    }
+
+    pub fn mutate_explorer_entry(&self, operation: Operation) -> Result<ExplorerChange, Error> {
+        let _guard = self
+            .writes
+            .lock()
+            .map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        match operation {
+            Operation::Create { parent, name, kind } => {
+                validate_name(OsStr::new(&name))?;
+                let anchors = pin_directory(&self.root, &parent)?;
+                let directory = anchors.last().unwrap();
+                create_entry(directory, OsStr::new(&name), kind)?;
+                Ok(ExplorerChange::Created {
+                    path: parent.join(name),
+                    kind,
+                })
+            }
+            Operation::Rename { target, name } => {
+                validate_name(OsStr::new(&name))?;
+                let (parent, old_name) = split_entry(&target.path)?;
+                let anchors = pin_directory(&self.root, parent)?;
+                let file = checked_source(
+                    anchors.last().unwrap(),
+                    old_name,
+                    target.kind,
+                    &target.stamp,
+                )?;
+                if old_name != OsStr::new(&name) {
+                    rename_without_replace(&file, anchors.last().unwrap(), OsStr::new(&name))?;
+                }
+                Ok(ExplorerChange::Renamed {
+                    to: parent.join(name),
+                    from: target.path,
+                    kind: target.kind,
+                })
+            }
+            Operation::Remove { target } => {
+                let (parent, name) = split_entry(&target.path)?;
+                let anchors = pin_directory(&self.root, parent)?;
+                let file =
+                    checked_source(anchors.last().unwrap(), name, target.kind, &target.stamp)?;
+                // Preserve the entire entry with one handle-based operation. In
+                // particular, do not enumerate or traverse a directory subtree.
+                let recovery = format!(
+                    ".nexo-save-removed-{}-{}",
+                    std::process::id(),
+                    NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+                );
+                rename_without_replace(&file, anchors.last().unwrap(), OsStr::new(&recovery))?;
+                Ok(ExplorerChange::Removed {
+                    recovery: parent.join(recovery),
+                    path: target.path,
+                    kind: target.kind,
+                })
+            }
+        }
+    }
+}
+
+fn create_entry(parent: &Dir, name: &OsStr, kind: Kind) -> Result<(), Error> {
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    let length = (units.len() * size_of::<u16>()) as u16;
+    let mut name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &mut name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: null_mut(),
+        SecurityQualityOfService: null_mut(),
+    };
+    let create_options = match kind {
+        Kind::Directory => FILE_DIRECTORY_FILE,
+        Kind::File => FILE_NON_DIRECTORY_FILE,
+    };
+    let mut handle = null_mut();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: all structures live through the call. The name is a validated
+    // single component. FILE_CREATE rejects an occupied name atomically.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut io_status,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            create_options,
+            null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(map_status(status));
+    }
+    // SAFETY: on success NtCreateFile returns a new owned file handle.
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    Ok(())
+}
+
+fn split_entry(path: &Path) -> Result<(&Path, &OsStr), Error> {
+    let name = path.file_name().ok_or(Error::OutsideWorkspace)?;
+    validate_name(name)?;
+    Ok((path.parent().ok_or(Error::OutsideWorkspace)?, name))
+}
+
+fn validate_name(name: &OsStr) -> Result<(), Error> {
+    let name = name.to_str().ok_or(Error::InvalidName)?;
+    if is_explorer_recovery_name(OsStr::new(name)) {
+        return Err(Error::ProtectedPath);
+    }
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.encode_utf16().count() > 255
+        || name
+            .chars()
+            .any(|ch| ch <= '\u{1f}' || "<>:\"/\\|?*".contains(ch))
+    {
+        return Err(Error::InvalidName);
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|digit| {
+            matches!(
+                digit,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    }) {
+        return Err(Error::InvalidName);
+    }
+    Ok(())
+}
+
+fn pin_directory(root: &Dir, path: &Path) -> Result<Vec<Dir>, Error> {
+    if path
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(Error::OutsideWorkspace);
+    }
+    // Keep every ancestor open without FILE_SHARE_DELETE. A concurrent rename
+    // cannot detach a pinned parent while a relative operation is in progress.
+    let anchor = root
+        .open_with(".", &options(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES))
+        .map_err(map_io)?;
+    let mut anchors = vec![Dir::from_std_file(anchor.into_std())];
+    for name in path.iter() {
+        validate_name(name)?;
+        let parent = anchors.last().unwrap();
+        let file = open_entry(
+            parent,
+            name,
+            &options(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES),
+        )?;
+        if entry_kind(&file)? != Kind::Directory {
+            return Err(Error::UnsupportedEntry);
+        }
+        anchors.push(Dir::from_std_file(file.into_std()));
+    }
+    Ok(anchors)
+}
+
+fn options(access: u32) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    options
+}
+
+fn open_entry(parent: &Dir, name: &OsStr, options: &OpenOptions) -> Result<File, Error> {
+    let file = parent.open_with(name, options).map_err(map_io)?;
+    entry_kind(&file)?;
+    // Resolve DOS short-name aliases before accepting a visible entry.
+    // The handle already pins this object and its ancestors.
+    let actual = normalized_name(&file)?;
+    if is_explorer_recovery_name(&actual) {
+        return Err(Error::ProtectedPath);
+    }
+    if !actual.eq_ignore_ascii_case(name) {
+        return Err(Error::Conflict);
+    }
+    Ok(file)
+}
+
+fn checked_source(
+    parent: &Dir,
+    name: &OsStr,
+    kind: Kind,
+    expected: &ExplorerEntryStamp,
+) -> Result<File, Error> {
+    // Do not share writes or deletion while comparing the source and moving it.
+    let file = open_entry(
+        parent,
+        name,
+        options(DELETE | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ),
+    )
+    .map_err(|error| match error {
+        Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
+        other => other,
+    })?;
+    if stamp(&file)? != (kind, expected.clone()) {
+        return Err(Error::Conflict);
+    }
+    Ok(file)
+}
+
+fn normalized_name(file: &File) -> Result<OsString, Error> {
+    let mut buffer = vec![0; 512];
+    loop {
+        // SAFETY: the live file owns the handle and the buffer is writable.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(map_io(io::Error::last_os_error()));
+        }
+        if length < buffer.len() {
+            let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
+            return path
+                .file_name()
+                .map(OsStr::to_owned)
+                .ok_or(Error::OutsideWorkspace);
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+fn entry_kind(file: &File) -> Result<Kind, Error> {
+    let info: FILE_BASIC_INFO = query(file, FileBasicInfo)?;
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(Error::OutsideWorkspace);
+    }
+    Ok(if info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        Kind::Directory
+    } else {
+        Kind::File
+    })
+}
+
+fn stamp(file: &File) -> Result<(Kind, ExplorerEntryStamp), Error> {
+    let id: FILE_ID_INFO = query(file, FileIdInfo)?;
+    let info: FILE_BASIC_INFO = query(file, FileBasicInfo)?;
+    let standard: FILE_STANDARD_INFO = query(file, FileStandardInfo)?;
+    if standard.DeletePending {
+        return Err(Error::Conflict);
+    }
+    let kind = if standard.Directory {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    Ok((
+        kind,
+        ExplorerEntryStamp {
+            volume: id.VolumeSerialNumber,
+            file_id: id.FileId.Identifier,
+            created: info.CreationTime,
+            modified: info.LastWriteTime,
+            changed: info.ChangeTime,
+            size: standard.EndOfFile,
+        },
+    ))
+}
+
+fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Result<T, Error> {
+    let mut info = T::default();
+    // SAFETY: callers pair the information class with its Windows C struct.
+    // The buffer is initialized, writable, and lives through the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            class,
+            (&mut info as *mut T).cast(),
+            size_of::<T>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(map_io(io::Error::last_os_error()))
+    } else {
+        Ok(info)
+    }
+}
+
+fn rename_without_replace(file: &File, parent: &Dir, name: &OsStr) -> Result<(), Error> {
+    let units: Vec<u16> = name.encode_wide().collect();
+    let bytes = units.len() * size_of::<u16>();
+    let size = size_of::<FILE_RENAME_INFORMATION>() + bytes;
+    let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: the allocation has native alignment and covers the header and
+    // variable-length name. The zeroed flags disable replacement. The retained
+    // directory handle makes the single name relative to this exact parent.
+    let status = unsafe {
+        (*info).RootDirectory = parent.as_raw_handle();
+        (*info).FileNameLength = bytes as u32;
+        let destination = buffer
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(offset_of!(FILE_RENAME_INFORMATION, FileName))
+            .cast::<u16>();
+        std::ptr::copy_nonoverlapping(units.as_ptr(), destination, units.len());
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut io_status,
+            info.cast::<c_void>(),
+            size as u32,
+            FileRenameInformation,
+        )
+    };
+    if status < 0 {
+        Err(map_status(status))
+    } else {
+        Ok(())
+    }
+}
+
+fn map_status(status: NTSTATUS) -> Error {
+    // SAFETY: RtlNtStatusToDosError translates an NTSTATUS value without pointers.
+    let error = unsafe { RtlNtStatusToDosError(status) };
+    map_io(io::Error::from_raw_os_error(error as i32))
+}
+
+fn map_io(error: io::Error) -> Error {
+    match (error.raw_os_error(), error.kind()) {
+        (Some(32 | 33), _) => Error::Busy,
+        (Some(raw), _)
+            if raw as u32 == ERROR_REPARSE_POINT_ENCOUNTERED
+                || raw as u32 == ERROR_STOPPED_ON_SYMLINK =>
+        {
+            Error::OutsideWorkspace
+        }
+        (_, io::ErrorKind::AlreadyExists) => Error::AlreadyExists,
+        (_, io::ErrorKind::NotFound) => Error::NotFound,
+        (_, io::ErrorKind::PermissionDenied) => Error::PermissionDenied,
+        (_, kind) => Error::Io(kind),
+    }
+}

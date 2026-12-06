@@ -1,0 +1,100 @@
+//! Explorer mutations performed by a workspace service on a background worker.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::WorkspaceId;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExplorerEntryKind {
+    File,
+    Directory,
+}
+
+/// Provider-defined identity and version data. Consumers pass it back unchanged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplorerEntryStamp {
+    pub volume: u64,
+    pub file_id: [u8; 16],
+    pub created: i64,
+    pub modified: i64,
+    pub changed: i64,
+    pub size: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplorerTarget {
+    pub workspace: WorkspaceId,
+    pub path: PathBuf,
+    pub kind: ExplorerEntryKind,
+    pub stamp: ExplorerEntryStamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExplorerMutation {
+    Create {
+        parent: PathBuf,
+        name: String,
+        kind: ExplorerEntryKind,
+    },
+    Rename {
+        target: ExplorerTarget,
+        name: String,
+    },
+    /// Move the selected entry to local recovery after explicit confirmation.
+    Remove { target: ExplorerTarget },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExplorerChange {
+    Created {
+        path: PathBuf,
+        kind: ExplorerEntryKind,
+    },
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+        kind: ExplorerEntryKind,
+    },
+    Removed {
+        path: PathBuf,
+        recovery: PathBuf,
+        kind: ExplorerEntryKind,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplorerMutationResult {
+    pub workspace: WorkspaceId,
+    pub change: ExplorerChange,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ExplorerMutationError {
+    InvalidName,
+    OutsideWorkspace,
+    ProtectedPath,
+    UnsupportedEntry,
+    AlreadyExists,
+    NotFound,
+    Conflict,
+    WrongWorkspace,
+    PermissionDenied,
+    Busy,
+    Io(io::ErrorKind),
+}
+
+pub trait ExplorerMutations: Send + Sync {
+    fn inspect_explorer_target(
+        &self,
+        workspace: WorkspaceId,
+        path: &Path,
+    ) -> Result<ExplorerTarget, ExplorerMutationError>;
+
+    fn mutate_explorer(
+        &self,
+        workspace: WorkspaceId,
+        operation: ExplorerMutation,
+    ) -> Result<ExplorerMutationResult, ExplorerMutationError>;
+}

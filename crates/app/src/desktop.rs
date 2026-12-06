@@ -3,13 +3,17 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use nexo_contracts::explorer::{
+    ExplorerMutation, ExplorerMutationError, ExplorerMutationResult, ExplorerMutations,
+    ExplorerTarget,
+};
 use nexo_contracts::{ServiceError, WorkspaceId};
 use nexo_settings::{Preferences, Session, State};
 use nexo_ui::explorer::{
     OpenedWorkspaceFile, SaveFailure, SaveOutcome, WorkspaceBackend, WorkspaceEntry,
-    WorkspaceEntryKind, next_workspace_id, path_is_inside_recovery,
+    WorkspaceEntryKind, next_workspace_id,
 };
-use nexo_workspace::{EntryKind, WorkspaceFiles};
+use nexo_workspace::{EntryKind, WorkspaceFiles, is_explorer_recovery_name};
 
 pub struct DesktopWorkspace {
     id: WorkspaceId,
@@ -93,6 +97,9 @@ impl WorkspaceBackend for DesktopWorkspace {
                 // The UI contract uses UTF-8 names. Do not replace bytes with a name
                 // that could refer to a different file.
                 let name = entry.name.into_string().ok()?;
+                if name.to_ascii_lowercase().starts_with(".nexo-save-removed-") {
+                    return None;
+                }
                 let kind = match entry.kind {
                     EntryKind::Directory => WorkspaceEntryKind::Directory,
                     EntryKind::File => WorkspaceEntryKind::File,
@@ -122,7 +129,7 @@ impl WorkspaceBackend for DesktopWorkspace {
             cause,
             recovery: None,
         };
-        if path_is_inside_recovery(relative) {
+        if relative.iter().any(is_explorer_recovery_name) {
             return Err(failure(ServiceError::Io(io::ErrorKind::PermissionDenied)));
         }
         let mut file = self.files.read(relative).map_err(|error| match error {
@@ -146,13 +153,274 @@ impl WorkspaceBackend for DesktopWorkspace {
     }
 }
 
+impl ExplorerMutations for DesktopWorkspace {
+    fn inspect_explorer_target(
+        &self,
+        workspace: WorkspaceId,
+        path: &Path,
+    ) -> Result<ExplorerTarget, ExplorerMutationError> {
+        if workspace != self.id {
+            return Err(ExplorerMutationError::WrongWorkspace);
+        }
+        let (kind, stamp) = self.files.inspect_explorer_entry(path)?;
+        Ok(ExplorerTarget {
+            workspace,
+            path: path.to_owned(),
+            kind,
+            stamp,
+        })
+    }
+
+    fn mutate_explorer(
+        &self,
+        workspace: WorkspaceId,
+        operation: ExplorerMutation,
+    ) -> Result<ExplorerMutationResult, ExplorerMutationError> {
+        if workspace != self.id
+            || match &operation {
+                ExplorerMutation::Create { .. } => false,
+                ExplorerMutation::Rename { target, .. } | ExplorerMutation::Remove { target } => {
+                    target.workspace != self.id
+                }
+            }
+        {
+            return Err(ExplorerMutationError::WrongWorkspace);
+        }
+        let change = self.files.mutate_explorer_entry(operation)?;
+        Ok(ExplorerMutationResult { workspace, change })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryKind as Kind};
     use nexo_contracts::{Edit, TextRange};
     use nexo_editor_core::{DocumentBuffer, EditHistory};
     use std::fs;
     use std::sync::Arc;
+
+    #[test]
+    fn explorer_creates_renames_and_removes_entries_without_losing_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = DesktopWorkspace::open(root.path(), root.path().join("state.json")).unwrap();
+        let id = backend.workspace_id();
+        let create = |parent: &str, name: &str, kind| ExplorerMutation::Create {
+            parent: parent.into(),
+            name: name.into(),
+            kind,
+        };
+        let inspect = |path: &str| {
+            backend
+                .inspect_explorer_target(id, Path::new(path))
+                .unwrap()
+        };
+
+        backend
+            .mutate_explorer(id, create("", "src", Kind::Directory))
+            .unwrap();
+        backend
+            .mutate_explorer(id, create("src", "main.rs", Kind::File))
+            .unwrap();
+        assert_eq!(fs::read(root.path().join("src/main.rs")).unwrap(), b"");
+        fs::write(root.path().join("src/main.rs"), "fn main() {}").unwrap();
+        assert_eq!(
+            backend.mutate_explorer(id, create("src", "main.rs", Kind::File)),
+            Err(ExplorerMutationError::AlreadyExists)
+        );
+        assert_eq!(
+            backend.mutate_explorer(id, create("", "SRC", Kind::Directory)),
+            Err(ExplorerMutationError::AlreadyExists)
+        );
+        backend
+            .mutate_explorer(
+                id,
+                ExplorerMutation::Rename {
+                    target: inspect("src/main.rs"),
+                    name: "Main.rs".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            backend.entries(Path::new("src")).unwrap()[0].name,
+            "Main.rs"
+        );
+        backend
+            .mutate_explorer(
+                id,
+                ExplorerMutation::Rename {
+                    target: inspect("src"),
+                    name: "SRC".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(backend.entries(Path::new("")).unwrap()[0].name, "SRC");
+        assert_eq!(
+            backend.read(Path::new("SRC/Main.rs")).unwrap().text,
+            "fn main() {}"
+        );
+        let ExplorerChange::Removed { recovery, .. } = backend
+            .mutate_explorer(
+                id,
+                ExplorerMutation::Remove {
+                    target: inspect("SRC"),
+                },
+            )
+            .unwrap()
+            .change
+        else {
+            panic!("expected directory removal")
+        };
+        assert!(!root.path().join("SRC").exists());
+        assert!(backend.entries(Path::new("")).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(root.path().join(&recovery).join("Main.rs")).unwrap(),
+            "fn main() {}"
+        );
+        assert_eq!(
+            backend.inspect_explorer_target(id, &recovery),
+            Err(ExplorerMutationError::ProtectedPath)
+        );
+
+        backend
+            .mutate_explorer(id, create("", "single.txt", Kind::File))
+            .unwrap();
+        let ExplorerChange::Removed { recovery, .. } = backend
+            .mutate_explorer(
+                id,
+                ExplorerMutation::Remove {
+                    target: inspect("single.txt"),
+                },
+            )
+            .unwrap()
+            .change
+        else {
+            panic!("expected file removal")
+        };
+        assert!(!root.path().join("single.txt").exists());
+        assert!(root.path().join(recovery).is_file());
+        assert!(backend.entries(Path::new("")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn explorer_rejects_stale_targets_wrong_workspaces_occupied_names_and_active_writers() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let other = root.path().join("other");
+        fs::write(&source, "old").unwrap();
+        let backend = DesktopWorkspace::open(root.path(), root.path().join("state.json")).unwrap();
+        let id = backend.workspace_id();
+        let inspect = || {
+            backend
+                .inspect_explorer_target(id, Path::new("source"))
+                .unwrap()
+        };
+        let rename = |target| ExplorerMutation::Rename {
+            target,
+            name: "other".into(),
+        };
+        assert_eq!(
+            backend.mutate_explorer(next_workspace_id(), rename(inspect())),
+            Err(ExplorerMutationError::WrongWorkspace)
+        );
+        let prepared = inspect();
+        fs::write(&other, "competitor").unwrap();
+        assert_eq!(
+            backend.mutate_explorer(id, rename(prepared)),
+            Err(ExplorerMutationError::AlreadyExists)
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), "competitor");
+        let prepared = inspect();
+        let writer = fs::OpenOptions::new().write(true).open(&source).unwrap();
+        assert_eq!(
+            backend.mutate_explorer(id, ExplorerMutation::Remove { target: prepared }),
+            Err(ExplorerMutationError::Busy)
+        );
+        drop(writer);
+        let prepared = inspect();
+        fs::rename(&source, root.path().join("old-source")).unwrap();
+        fs::write(&source, "old").unwrap();
+        assert_eq!(
+            backend.mutate_explorer(id, ExplorerMutation::Remove { target: prepared }),
+            Err(ExplorerMutationError::Conflict)
+        );
+        let prepared = inspect();
+        backend
+            .save(Path::new("source"), "old", "saved".into())
+            .unwrap();
+        assert_eq!(
+            backend.mutate_explorer(id, ExplorerMutation::Remove { target: prepared }),
+            Err(ExplorerMutationError::Conflict)
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "saved");
+    }
+
+    #[test]
+    fn explorer_rejects_windows_aliases_and_paths_outside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let backend = DesktopWorkspace::open(root.path(), root.path().join("state.json")).unwrap();
+        let id = backend.workspace_id();
+        let create = |parent: &Path, name: &str| {
+            backend.mutate_explorer(
+                id,
+                ExplorerMutation::Create {
+                    parent: parent.to_owned(),
+                    name: name.into(),
+                    kind: Kind::File,
+                },
+            )
+        };
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "NUL.txt",
+            "CONIN$",
+            "LPT².log",
+            "file:ads",
+            "a/b",
+            "a\\b",
+            "a.",
+            "a ",
+        ] {
+            assert_eq!(
+                create(Path::new(""), invalid),
+                Err(ExplorerMutationError::InvalidName),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            create(Path::new(""), ".NEXO-SAVE-123"),
+            Err(ExplorerMutationError::ProtectedPath)
+        );
+        assert_eq!(
+            create(Path::new(".."), "escape"),
+            Err(ExplorerMutationError::OutsideWorkspace)
+        );
+        assert_eq!(
+            create(outside.path(), "escape"),
+            Err(ExplorerMutationError::OutsideWorkspace)
+        );
+        let junction = root.path().join("junction");
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("New-Item -ItemType Junction -Path $env:NEXO_TEST_LINK -Target $env:NEXO_TEST_TARGET -ErrorAction Stop | Out-Null")
+            .env("NEXO_TEST_LINK", &junction)
+            .env("NEXO_TEST_TARGET", outside.path())
+            .status().unwrap();
+        assert!(status.success());
+        assert_eq!(
+            create(Path::new("junction"), "escape"),
+            Err(ExplorerMutationError::OutsideWorkspace)
+        );
+        assert_eq!(
+            backend.inspect_explorer_target(id, Path::new("junction")),
+            Err(ExplorerMutationError::OutsideWorkspace)
+        );
+        fs::remove_dir(junction).unwrap();
+        assert!(!outside.path().join("escape").exists());
+    }
 
     #[test]
     fn worker_opens_real_file_saves_edit_and_preserves_external_change() {

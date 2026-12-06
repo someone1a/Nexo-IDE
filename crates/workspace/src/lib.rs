@@ -1,5 +1,11 @@
 //! Bounded UTF-8 file access anchored to an open workspace directory.
 
+#[cfg(windows)]
+mod explorer;
+
+#[cfg(windows)]
+pub use explorer::is_explorer_recovery_name;
+
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};

@@ -8,5 +8,14 @@ publish = false
 cap-std = "4.0.3"
 nexo-contracts = { path = "../contracts" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
 [dev-dependencies]
 tempfile = "3"
