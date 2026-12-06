@@ -53,3 +53,21 @@ Verificar como usuario estándar en Windows x64 limpio, sin Rust, Cargo, Node.js
 - Preservar preferencias durante actualización y desinstalación. Empaquetar el mismo binario en el instalador y el ZIP portable.
 - Comprobar VCRUNTIME140.dll e icuuc.dll sobre el candidato final. Validar instalación, actualización, desinstalación y ZIP en Windows limpio sin herramientas de desarrollo.
 - Registrar SHA-256, notas de versión y limitaciones conocidas. Conservar la documentación para testers y el reporte voluntario de errores ya definidos en el borrador del hito.
+
+## Criterio obligatorio — Eliminación recuperable fuera del proyecto
+
+Las eliminaciones normales de archivos y carpetas requieren confirmación explícita, protección de documentos modificados y ejecución de disco fuera del hilo gráfico. Deben conservar el elemento y su contenido en un destino recuperable fuera del workspace, sin crear entradas de recuperación internas ni modificar Git. Los observadores del proyecto deben observar la retirada del elemento y el refresco posterior, sin un nuevo árbol de recuperación dentro de su ámbito. Un fallo no autoriza la eliminación permanente ni la sustitución automática del destino recuperable.
+
+### Evaluación de la papelera nativa
+
+Evaluar IFileOperation con FOFX_RECYCLEONDELETE en un trabajador COM, comprobando el resultado por elemento y la cancelación. En la VM de prueba, confirmar que Restaurar desde la papelera devuelve archivo o carpeta y contenido íntegro al lugar original. Comprobar modos sin papelera, políticas del usuario, volúmenes no compatibles, errores de permisos, cancelación, objetos sustituidos y reparse points en orígenes y ancestros. PostDeleteItem y GetAnyOperationsAborted ayudan a verificar el resultado; una comprobación posterior no garantiza por sí sola la seguridad de la operación.
+
+DeleteItem recibe IShellItem. La interfaz documentada no permite entregar directamente el handle exacto que el backend usa para fijar identidad y confinamiento. Revalidar una ruta justo antes de PerformOperations no cierra por sí solo la ventana de carrera. No usar una recursión que siga enlaces o junctions. Mover primero a una zona controlada y luego reciclar tampoco demuestra restauración a la ruta original del proyecto. La opción nativa solo pasa el gate si se prueban esas garantías antes de habilitarla.
+
+### Alternativa administrada si la papelera no pasa el gate
+
+Evaluar un almacén bajo LOCALAPPDATA/Nexo IDE/Recovery, autorizado de forma separada y comprobado por handles como externo al workspace, incluso cuando se abre el perfil o un ancestro. En el mismo volumen, preferir un traslado sin reemplazo desde el handle validado a un directorio privado anclado. Persistir identidad, ruta relativa original, destino y estado de la operación para reconciliar fallos. Restaurar mediante destino confinado y creación o publicación sin reemplazo, con error explícito si hay colisión. En otro volumen, bloquear la operación hasta contar con un traslado transaccional que preserve el contenido y los metadatos soportados y verifique que la copia es íntegra antes de retirar el original. Probar recuperación tras interrupciones, árbol no vacío, procesos concurrentes y watchers frontend sobre un repositorio desechable.
+
+Codex valida el diseño de backend, confinamiento y contrato de eliminación y restauración. Antigravity implementa confirmación, protección de documentos, presentación de resultados y la interacción de restauración que corresponda tras acordar opciones y reservar rutas. El mecanismo actual permanece disponible para las recuperaciones existentes y se mantiene hasta que la alternativa sea segura y probada. Este criterio no reabre la entrega congelada de A-022-S01 ni convierte su corrección en un rediseño de backend.
+
+Referencias oficiales: https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-deleteitem y https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags
