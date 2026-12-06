@@ -57,6 +57,8 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 
 ## Roadmap posterior al MVP
 
+- [Nexo EDU](NEXO_EDU.md) — línea estratégica posterior a la terminal integrada.
+
 - [Nexo AI Bridge](NEXO_AI_BRIDGE.md) — estrategia de proveedores e integración oficial con GitHub Copilot para la fase de IA.
 
 - [Developer Preview 0.1.0](DEVELOPER_PREVIEW_010.md) — hito de distribución privada para Windows x64.
