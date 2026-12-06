@@ -11,8 +11,8 @@ use std::sync::atomic::Ordering;
 
 use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
 use nexo_contracts::explorer::{
-    ExplorerChange, ExplorerEntryKind as Kind, ExplorerEntryStamp, ExplorerMutation as Operation,
-    ExplorerMutationError as Error,
+    ExplorerChange, ExplorerDirectoryIdentity, ExplorerEntryKind as Kind, ExplorerEntryStamp,
+    ExplorerMutation as Operation, ExplorerMutationError as Error,
 };
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -34,19 +34,6 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{NEXT_TEMP, WorkspaceFiles};
 
-/// Identity observed from the pinned parent during explorer preparation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExplorerDirectoryIdentity {
-    volume: u64,
-    file_id: [u8; 16],
-}
-
-struct InspectedEntry {
-    kind: Kind,
-    stamp: ExplorerEntryStamp,
-    parent: Option<ExplorerDirectoryIdentity>,
-}
-
 pub fn is_explorer_recovery_name(name: &OsStr) -> bool {
     name.to_string_lossy()
         .to_ascii_lowercase()
@@ -54,41 +41,21 @@ pub fn is_explorer_recovery_name(name: &OsStr) -> bool {
 }
 
 impl WorkspaceFiles {
-    pub fn inspect_explorer_entry(&self, path: &Path) -> Result<(Kind, ExplorerEntryStamp), Error> {
-        let entry = self.inspect_entry(path, false)?;
-        Ok((entry.kind, entry.stamp))
-    }
-
     pub fn inspect_anchored_explorer_entry(
         &self,
         path: &Path,
     ) -> Result<(Kind, ExplorerEntryStamp, ExplorerDirectoryIdentity), Error> {
-        let entry = self.inspect_entry(path, true)?;
-        Ok((
-            entry.kind,
-            entry.stamp,
-            entry.parent.ok_or(Error::Conflict)?,
-        ))
-    }
-
-    fn inspect_entry(&self, path: &Path, exact: bool) -> Result<InspectedEntry, Error> {
         let _guard = self
             .writes
             .lock()
             .map_err(|_| Error::Io(io::ErrorKind::Other))?;
         let (parent, name) = split_entry(path)?;
-        let anchors = pin_directory(&self.root, parent, exact)?;
+        let anchors = pin_directory(&self.root, parent)?;
         let directory = anchors.last().unwrap();
-        let file = open_entry(directory, name, &options(FILE_READ_ATTRIBUTES), exact)?;
-        let parent = exact.then(|| directory_identity(directory)).transpose()?;
+        let file = open_entry(directory, name, &options(FILE_READ_ATTRIBUTES))?;
         let (kind, stamp) = stamp(&file)?;
-        Ok(InspectedEntry {
-            kind,
-            stamp,
-            parent,
-        })
+        Ok((kind, stamp, directory_identity(directory)?))
     }
-
     /// Prepare the parent of a Create operation. An empty path is the root.
     pub fn inspect_explorer_parent(
         &self,
@@ -98,46 +65,31 @@ impl WorkspaceFiles {
             .writes
             .lock()
             .map_err(|_| Error::Io(io::ErrorKind::Other))?;
-        let anchors = pin_directory(&self.root, parent, true)?;
+        let anchors = pin_directory(&self.root, parent)?;
         directory_identity(anchors.last().unwrap())
-    }
-
-    pub fn mutate_explorer_entry(&self, operation: Operation) -> Result<ExplorerChange, Error> {
-        self.mutate_entry(operation, None)
     }
 
     pub fn mutate_anchored_explorer_entry(
         &self,
         operation: Operation,
-        parent: ExplorerDirectoryIdentity,
-    ) -> Result<ExplorerChange, Error> {
-        self.mutate_entry(operation, Some(parent))
-    }
-
-    fn mutate_entry(
-        &self,
-        operation: Operation,
-        expected_parent: Option<ExplorerDirectoryIdentity>,
+        expected_parent: ExplorerDirectoryIdentity,
     ) -> Result<ExplorerChange, Error> {
         let _guard = self
             .writes
             .lock()
             .map_err(|_| Error::Io(io::ErrorKind::Other))?;
-        let exact = expected_parent.is_some();
         let parent = match &operation {
             Operation::Create { parent, .. } => parent,
             Operation::Rename { target, .. } | Operation::Remove { target } => {
                 split_entry(&target.path)?.0
             }
         };
-        let anchors = pin_directory(&self.root, parent, exact).map_err(|error| match error {
-            Error::NotFound | Error::UnsupportedEntry if exact => Error::Conflict,
+        let anchors = pin_directory(&self.root, parent).map_err(|error| match error {
+            Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
             other => other,
         })?;
         let directory = anchors.last().unwrap();
-        if let Some(expected) = expected_parent
-            && directory_identity(directory)? != expected
-        {
+        if directory_identity(directory)? != expected_parent {
             return Err(Error::Conflict);
         }
         match operation {
@@ -152,7 +104,7 @@ impl WorkspaceFiles {
             Operation::Rename { target, name } => {
                 validate_name(OsStr::new(&name))?;
                 let (parent, old_name) = split_entry(&target.path)?;
-                let file = checked_source(directory, old_name, target.kind, &target.stamp, exact)?;
+                let file = checked_source(directory, old_name, target.kind, &target.stamp)?;
                 if old_name != OsStr::new(&name) {
                     rename_without_replace(&file, directory, OsStr::new(&name))?;
                 }
@@ -164,7 +116,7 @@ impl WorkspaceFiles {
             }
             Operation::Remove { target } => {
                 let (parent, name) = split_entry(&target.path)?;
-                let file = checked_source(directory, name, target.kind, &target.stamp, exact)?;
+                let file = checked_source(directory, name, target.kind, &target.stamp)?;
                 // Preserve the entire entry with one handle-based operation. In
                 // particular, do not enumerate or traverse a directory subtree.
                 let recovery = format!(
@@ -272,7 +224,7 @@ fn validate_name(name: &OsStr) -> Result<(), Error> {
     Ok(())
 }
 
-fn pin_directory(root: &Dir, path: &Path, exact: bool) -> Result<Vec<Dir>, Error> {
+fn pin_directory(root: &Dir, path: &Path) -> Result<Vec<Dir>, Error> {
     if path
         .components()
         .any(|part| !matches!(part, Component::Normal(_)))
@@ -292,7 +244,6 @@ fn pin_directory(root: &Dir, path: &Path, exact: bool) -> Result<Vec<Dir>, Error
             parent,
             name,
             &options(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES),
-            exact,
         )?;
         if entry_kind(&file)? != Kind::Directory {
             return Err(Error::UnsupportedEntry);
@@ -311,12 +262,7 @@ fn options(access: u32) -> OpenOptions {
     options
 }
 
-fn open_entry(
-    parent: &Dir,
-    name: &OsStr,
-    options: &OpenOptions,
-    exact: bool,
-) -> Result<File, Error> {
+fn open_entry(parent: &Dir, name: &OsStr, options: &OpenOptions) -> Result<File, Error> {
     let file = parent.open_with(name, options).map_err(map_io)?;
     entry_kind(&file)?;
     // Resolve DOS short-name aliases before accepting a visible entry.
@@ -325,12 +271,7 @@ fn open_entry(
     if is_explorer_recovery_name(&actual) {
         return Err(Error::ProtectedPath);
     }
-    let matches = if exact {
-        actual == name
-    } else {
-        actual.eq_ignore_ascii_case(name)
-    };
-    if !matches {
+    if actual != name {
         return Err(Error::Conflict);
     }
     Ok(file)
@@ -341,14 +282,12 @@ fn checked_source(
     name: &OsStr,
     kind: Kind,
     expected: &ExplorerEntryStamp,
-    exact: bool,
 ) -> Result<File, Error> {
     // Do not share writes or deletion while comparing the source and moving it.
     let file = open_entry(
         parent,
         name,
         options(DELETE | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ),
-        exact,
     )
     .map_err(|error| match error {
         Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
@@ -527,6 +466,7 @@ mod tests {
         (
             ExplorerTarget {
                 workspace: nexo_contracts::WorkspaceId(1),
+                parent_identity: parent,
                 path,
                 kind,
                 stamp,

@@ -6,8 +6,6 @@ La preparación de Rename y Remove conserva el path exacto, el tipo, el stamp de
 
 ## Coordinación con A-022-S01
 
-Codex y Antigravity deben acordar el transporte antes de editar las rutas compartidas. Propuesta mínima para Rename y Remove: añadir la identidad nativa del padre al objetivo preparado, conservarla en la UI y devolverla intacta al mutar. Para Create, el worker prepara la carpeta seleccionada y conserva su identidad hasta llamar a la mutación. Para creaciones anidadas, el worker prepara cada padre efectivo antes de crear dentro de él y conserva la reconciliación de resultados parciales.
+Rename y Remove transportan la identidad nativa del padre en `ExplorerTarget::parent_identity`. La UI conserva el valor observado al preparar el diálogo y lo devuelve intacto. Para Create el puente prepara la carpeta efectiva en el worker, incluida la raíz, y pasa su identidad a la mutación. Para creaciones anidadas cada paso prepara su padre efectivo y conserva la reconciliación de resultados parciales.
 
-El puente de escritorio debe invocar la vía anclada en todos los casos. Un chequeo de rutas por enumeración sirve como aviso temprano, pero la autorización final pertenece a la operación con handles. No realizar estas consultas en el hilo gráfico. Presentar `Conflict` como cambio externo de la entrada o del directorio y pedir que se actualice el explorador. Conservar la protección de documentos abiertos y realizar la corrección de renombrado de solo mayúsculas y minúsculas en la UI bajo A-022-S01.
-
-La API anterior sigue disponible durante la coordinación para que la entrega congelada conserve su contrato. La activación en el puente de escritorio y las pruebas de ambas partes son requisitos del cierre.
+El puente usa la vía anclada para las tres operaciones. La UI puede rechazar una observación obsoleta en el worker antes de mutar. La autorización final pertenece a la operación con handles. Las comprobaciones de apertura y guardado mantienen su alcance anterior. La prueba del puente sustituye el padre tras preparar un objetivo y comprueba conflictos con un stamp de origen idéntico.

@@ -195,13 +195,13 @@ impl ExplorerMutations for DesktopWorkspace {
         if workspace != self.id {
             return Err(ExplorerMutationError::WrongWorkspace);
         }
-        let (kind, stamp) = self.files.inspect_explorer_entry(path)?;
-        verify_exact_effective_path(&self.files, path)?;
+        let (kind, stamp, parent_identity) = self.files.inspect_anchored_explorer_entry(path)?;
         Ok(ExplorerTarget {
             workspace,
             path: path.to_owned(),
             kind,
             stamp,
+            parent_identity,
         })
     }
 
@@ -220,22 +220,17 @@ impl ExplorerMutations for DesktopWorkspace {
         {
             return Err(ExplorerMutationError::WrongWorkspace);
         }
-        match &operation {
+        let parent_identity = match &operation {
             ExplorerMutation::Create { parent, .. } => {
-                if !parent.as_os_str().is_empty() {
-                    self.files.inspect_explorer_entry(parent)?;
-                    verify_exact_effective_path(&self.files, parent)?;
-                }
+                self.files.inspect_explorer_parent(parent)?
             }
             ExplorerMutation::Rename { target, .. } | ExplorerMutation::Remove { target } => {
-                let (live_kind, live_stamp) = self.files.inspect_explorer_entry(&target.path)?;
-                if live_kind != target.kind || live_stamp != target.stamp {
-                    return Err(ExplorerMutationError::Conflict);
-                }
-                verify_exact_effective_path(&self.files, &target.path)?;
+                target.parent_identity
             }
-        }
-        let change = self.files.mutate_explorer_entry(operation)?;
+        };
+        let change = self
+            .files
+            .mutate_anchored_explorer_entry(operation, parent_identity)?;
         Ok(ExplorerMutationResult { workspace, change })
     }
 }

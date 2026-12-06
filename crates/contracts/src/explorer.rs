@@ -28,6 +28,14 @@ pub struct ExplorerTarget {
     pub path: PathBuf,
     pub kind: ExplorerEntryKind,
     pub stamp: ExplorerEntryStamp,
+    /// The provider's observation of the containing directory.
+    pub parent_identity: ExplorerDirectoryIdentity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExplorerDirectoryIdentity {
+    pub volume: u64,
+    pub file_id: [u8; 16],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

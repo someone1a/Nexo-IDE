@@ -467,6 +467,7 @@ fn verify_target_before_mutation(
         || live.path != expected.path
         || live.kind != expected.kind
         || live.stamp != expected.stamp
+        || live.parent_identity != expected.parent_identity
     {
         return Err(ExplorerMutationError::Conflict);
     }
@@ -488,6 +489,13 @@ mod tests {
     use super::*;
     use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryStamp};
     use std::sync::Mutex;
+
+    fn dummy_parent_identity() -> nexo_contracts::explorer::ExplorerDirectoryIdentity {
+        nexo_contracts::explorer::ExplorerDirectoryIdentity {
+            volume: 1,
+            file_id: [2; 16],
+        }
+    }
 
     fn dummy_stamp(size: i64) -> ExplorerEntryStamp {
         ExplorerEntryStamp {
@@ -519,6 +527,7 @@ mod tests {
                 path: path.to_path_buf(),
                 kind: ExplorerEntryKind::File,
                 stamp: dummy_stamp(12),
+                parent_identity: dummy_parent_identity(),
             })
         }
 
@@ -595,6 +604,7 @@ mod tests {
             path: PathBuf::from("css/style.css"),
             kind: ExplorerEntryKind::File,
             stamp: dummy_stamp(12),
+            parent_identity: dummy_parent_identity(),
         };
         let rename_dlg = ExplorerDialogState::new(ExplorerDialogKind::Rename {
             target: target.clone(),
@@ -735,6 +745,7 @@ mod tests {
                     path: self.live_path.clone(),
                     kind: ExplorerEntryKind::File,
                     stamp: self.live_stamp.clone(),
+                    parent_identity: dummy_parent_identity(),
                 })
             }
             fn mutate_explorer(
@@ -753,6 +764,7 @@ mod tests {
             path: PathBuf::from("nota.txt"),
             kind: ExplorerEntryKind::File,
             stamp: dummy_stamp(10),
+            parent_identity: dummy_parent_identity(),
         };
         let backend = ReplacedSourceMutations {
             ws,

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use nexo_app::desktop::DesktopWorkspace;
 use nexo_contracts::WorkspaceId;
+use nexo_contracts::explorer::ExplorerMutation;
 use nexo_contracts::explorer::{ExplorerChange, ExplorerMutationError};
 use nexo_ui::editor::EditorModel;
 use nexo_ui::explorer::{ExplorerState, WorkspaceBackend, collect_workspace_file_paths};
@@ -29,6 +30,48 @@ fn enable_windows_case_sensitivity(dir: &Path) {
         "fsutil setCaseSensitiveInfo failed for {}",
         dir.display()
     );
+}
+
+#[test]
+fn desktop_bridge_rejects_replaced_parent_with_same_source_stamp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(root.join("replacement")).unwrap();
+    fs::write(root.join("src/nota.txt"), "original").unwrap();
+    fs::hard_link(root.join("src/nota.txt"), root.join("replacement/nota.txt")).unwrap();
+
+    let ws = DesktopWorkspace::open(&root, temp.path().join("state.json")).unwrap();
+    let id = ws.workspace_id();
+    let mutations = ws.explorer_mutations().unwrap();
+    let path = Path::new("src/nota.txt");
+    let target = mutations.inspect_explorer_target(id, path).unwrap();
+
+    fs::rename(root.join("src"), root.join("original")).unwrap();
+    fs::rename(root.join("replacement"), root.join("src")).unwrap();
+    let live = mutations.inspect_explorer_target(id, path).unwrap();
+    assert_eq!(live.stamp, target.stamp);
+    assert_ne!(live.parent_identity, target.parent_identity);
+
+    for request in [
+        ExplorerMutation::Rename {
+            target: target.clone(),
+            name: "moved.txt".into(),
+        },
+        ExplorerMutation::Remove { target },
+    ] {
+        assert_eq!(
+            mutations.mutate_explorer(id, request),
+            Err(ExplorerMutationError::Conflict)
+        );
+    }
+    for parent in ["src", "original"] {
+        assert_eq!(fs::read_dir(root.join(parent)).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(root.join(parent).join("nota.txt")).unwrap(),
+            b"original"
+        );
+    }
 }
 
 #[test]
