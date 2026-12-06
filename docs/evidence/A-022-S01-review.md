@@ -49,3 +49,29 @@ En Windows MSVC, formato, Clippy con -D warnings en ambos grafos y ambas suites 
 ### Recuperación de la reserva vencida
 
 Codex verificó el cese de la sesión propietaria sin procesos de escritura, compilación ni prueba asociados. Los diez archivos coincidieron con Submit antes y después de Recover. El procedimiento oficial conservó los cambios, devolvió la reserva a Antigravity en editing y rotó el token. Se verificó la custodia local cifrada para la misma cuenta de Windows. Antigravity queda autorizado a aplicar las correcciones, registrar sus pruebas y volver a congelar con Submit. El dictamen de revisión anterior sigue vigente.
+
+## Revisión independiente de la segunda entrega
+
+Dictamen: requiere corrección bloqueante. Se cotejaron las diez rutas y SHA-256 de Submit. El binario en target/release/nexo-app.exe coincide con FE2C7D156FB3F4DD0A22839808E8DB4A7937552E44285FD5100436E81666E5BA. Los 74 y 81 resultados y Clippy se toman de la evidencia de Antigravity. Codex comprobó git diff --check y ejecutó únicamente la sonda NTFS descrita abajo.
+
+### Alta — Identidad del objeto confundida con identidad de la entrada
+
+crates/ui/src/explorer_mutations_ui.rs:245 y :341 consideran equivalentes dos rutas candidatas si su volumen y file_id coinciden. En NTFS dos enlaces duros son nombres diferentes del mismo objeto. En un directorio sensible a mayúsculas, nota.txt y NOTA.txt pueden ser dos enlaces distintos con ese mismo par. crates/ui/src/gpui_shell.rs:1710 aplica la equivalencia al abrir, y :5807 y :5822 la usan para reubicar o cerrar pestañas. crates/ui/src/tabs.rs:435 y :483 aceptan el TabId verificado sin exigir la identidad de la entrada de directorio.
+
+Sonda ejecutada en una carpeta temporal NTFS con sensibilidad a mayúsculas habilitada. Se creó nota.txt y un enlace duro NOTA.txt al mismo objeto. fsutil file queryFileID devolvió 0x0000000000000000001f00000005532f para ambos. Tras renombrar solo NOTA.txt, coexistieron nota.txt y movida.txt. Esto reproduce la premisa de disco. El efecto en la UI se deriva del código, sin atribuirlo a una prueba gráfica.
+
+Reproducción del flujo: abrir nota.txt y renombrar NOTA.txt a movida.txt desde el árbol. La UI puede mover la pestaña de nota.txt a movida.txt aunque el primer nombre siga válido. Quitar NOTA.txt puede cerrar indebidamente la pestaña de nota.txt. La aplicación guarda por ruta y puede separar enlaces durante la publicación de una nueva versión, por lo que la asociación equivocada altera qué nombre recibe un guardado posterior.
+
+Probar enlaces duros con nombres solo distintos en casing, además del par ordinario con file_id distintos. Verificar la entrada de directorio con su spelling autorizado o rechazar de forma conservadora una equivalencia que no esté probada. No inferir que dos nombres son la misma entrada solo a partir del inode de Windows.
+
+### Alta — Equivalencias y excepciones pueden envejecer antes del despacho
+
+crates/ui/src/gpui_shell.rs:5469 inspecciona candidatos antes del diálogo. La confirmación (:5573) solo coteja TabId o texto de ruta con los resultados anteriores. El trabajador (:5693) muta el origen y el backend revalida su stamp, pero no vuelve a resolver las rutas alternativas que determinan pestañas afectadas y excepciones al bloqueo. Entre el diálogo y la confirmación, un tercero puede sustituir una entrada candidata sin cambiar el origen ni el TabId. El resultado aplica entonces una equivalencia vencida o permite una operación sobre una ruta cuya distinción ya no está verificada.
+
+Agregar una regresión determinista que sustituya un candidato después de la inspección inicial con el origen intacto. Mantener cualquier comprobación de disco en el trabajador y usar una política conservadora cuando la equivalencia no pueda mantenerse durante la operación. Al aplicar resultados, comprobar la ruta y la generación de las pestañas antes de reubicarlas.
+
+### Verificaciones restantes
+
+Se confirmó que las inspecciones de identidad de apertura y preparación se ejecutan en background_spawn. El código inspeccionado incluye liberación de la operación al completar respuestas obsoletas, guardas de cambio de workspace y cierre, validación de secuencia de errores de enumeración, aviso de resultados parciales y retiro de workspace_root y de su acción de menú. Estos avances no eliminan los dos riesgos de identidad. La validación gráfica física queda pendiente del candidato corregido.
+
+Antigravity debe retomar la reserva con Resume, corregir y volver a entregar con Submit. Codex conserva el release y la entrega congelada sin integrar. La recuperación fuera del proyecto continúa por separado en el roadmap.
