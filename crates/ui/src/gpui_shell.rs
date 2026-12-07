@@ -990,6 +990,8 @@ pub struct NexoShellView {
     open_workspace_cb: Option<WorkspaceOpenCallback>,
     persist_state_cb: Option<StatePersistCallback>,
     empty_workspace_notice: Option<String>,
+    welcome_open_error: Option<String>,
+    pending_welcome_file: Option<PathBuf>,
     tabs: TabManager,
     editors: HashMap<TabId, Entity<EditorView>>,
     context_menu: Option<ContextMenuState>,
@@ -1081,6 +1083,8 @@ impl NexoShellView {
             open_workspace_cb: config.open_workspace,
             persist_state_cb: config.on_persist_state,
             empty_workspace_notice: empty_notice.clone(),
+            welcome_open_error: None,
+            pending_welcome_file: None,
             tabs: TabManager::new(),
             editors: HashMap::new(),
             context_menu: None,
@@ -1106,7 +1110,7 @@ impl NexoShellView {
                 }
             }
         } else {
-            view.state.focus_zone = FocusZone::PrimarySidebar;
+            view.state.focus_zone = FocusZone::EditorArea;
         }
 
         view.focus_active_zone(window, cx);
@@ -2004,6 +2008,7 @@ impl NexoShellView {
     }
 
     fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_welcome_file = None;
         self.context_menu = None;
         self.palette.close();
         if self.open_workspace_cb.is_none() {
@@ -2033,6 +2038,73 @@ impl NexoShellView {
             });
         })
         .detach();
+    }
+
+    fn open_welcome_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self.backend.is_some() {
+            self.open_palette(PaletteMode::QuickOpen, window, cx);
+            return;
+        }
+        self.palette.close();
+        if self.open_workspace_cb.is_none() {
+            self.status_notice = Some(
+                "Modo demostración: ejecuta el binario de producción para abrir archivos locales."
+                    .into(),
+            );
+            self.focus_active_zone(window, cx);
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Abrir archivo local".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let (Some(parent), Some(name)) = (chosen.parent(), chosen.file_name()) else {
+                return;
+            };
+            let parent_dir = parent.to_path_buf();
+            let rel = PathBuf::from(name);
+            let _ = this.update(cx, |view, cx| {
+                view.pending_welcome_file = Some(rel);
+                view.request_switch_workspace(parent_dir, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn create_file_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self.backend.is_some() {
+            let parent = self.explorer.target_parent_for_create();
+            self.open_explorer_create_dialog(parent, false, window, cx);
+            return;
+        }
+        self.status_notice =
+            Some("Abre primero una carpeta de proyecto (Ctrl+O) para crear archivos.".into());
+        self.open_folder_dialog(window, cx);
+    }
+
+    fn open_settings_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.state.active_sidebar = SidebarView::Settings;
+        self.state.user_primary_open = true;
+        self.state.focus_zone = FocusZone::PrimarySidebar;
+        self.status_notice = Some(
+            "Configuración abierta en el panel lateral. Usa Ctrl+Shift+T para alternar tema."
+                .into(),
+        );
+        self.focus_active_zone(window, cx);
+        cx.notify();
     }
 
     fn inspect_editor_map(
@@ -2182,6 +2254,8 @@ impl NexoShellView {
                     Ok(loaded) => match validation {
                         SwitchValidationResult::Valid => view.apply_loaded_workspace(loaded, cx),
                         SwitchValidationResult::Invalidated { reason } => {
+                            view.pending_welcome_file = None;
+                            view.welcome_open_error = Some(reason.into());
                             view.status_notice = Some(reason.into());
                             let (dirty_titles, _dirty_ids, saving_ids) =
                                 collect_unsaved_for_switch(&view.tabs, |id| {
@@ -2200,7 +2274,10 @@ impl NexoShellView {
                         }
                     },
                     Err(err) => {
-                        view.status_notice = Some(format!("No se pudo abrir la carpeta: {err}"));
+                        view.pending_welcome_file = None;
+                        let msg = format!("No se pudo abrir la carpeta: {err}");
+                        view.welcome_open_error = Some(msg.clone());
+                        view.status_notice = Some(msg);
                         cx.notify();
                     }
                 }
@@ -2214,6 +2291,7 @@ impl NexoShellView {
         self.explorer_op_seq += 1;
         self.active_explorer_mutation = None;
         self.explorer_dialog = None;
+        self.welcome_open_error = None;
         let ws_name = loaded.backend.workspace_name().to_string();
         let ws_id = loaded.backend.workspace_id();
         self.backend = Some(loaded.backend);
@@ -2229,6 +2307,9 @@ impl NexoShellView {
         self.status_notice = Some(format!("Workspace activo: {ws_name} (id={})", ws_id.0));
 
         self.apply_restored_state(&loaded.restored, true, cx);
+        if let Some(rel) = self.pending_welcome_file.take() {
+            self.open_workspace_file(rel, false, true, cx);
+        }
         self.refresh_explorer_dir(PathBuf::new(), cx);
         self.refresh_quick_open_index(cx);
         log::info!(
@@ -3060,6 +3141,27 @@ impl NexoShellView {
                 .text_size(px(12.))
                 .text_color(t.fg_secondary.to_gpui())
                 .child(hint)
+                .when(view == SidebarView::Settings, |col| {
+                    let mut theme_box = div().flex().flex_col().gap(px(6.)).child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .child("Tema activo"),
+                    );
+                    for (idx, theme_id) in ThemeId::ALL.into_iter().enumerate() {
+                        let selected = self.state.theme_id == theme_id;
+                        theme_box = theme_box.child(self.render_small_button(
+                            ("sidebar-theme", idx),
+                            theme_id.display_name(),
+                            selected,
+                            false,
+                            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                this.apply_theme_id(theme_id, true, cx);
+                            }),
+                        ));
+                    }
+                    col.child(theme_box)
+                })
                 .child(
                     div()
                         .p(px(8.))
@@ -3655,36 +3757,126 @@ impl NexoShellView {
                 .w_full()
                 .child(editor)
                 .into_any_element(),
-            None if self.backend.is_none() => div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(12.))
-                .text_size(px(13.))
-                .text_color(t.fg_secondary.to_gpui())
-                .child("Abre una carpeta local para explorar y editar proyectos reales.")
-                .when_some(self.empty_workspace_notice.clone(), |col, notice| {
-                    col.child(
+            None => self.render_welcome_screen(cx),
+        };
+
+        frame.child(viewport).into_any_element()
+    }
+
+    fn render_welcome_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        let has_workspace = self.backend.is_some();
+        let shortcuts = [
+            ("Abrir carpeta", "Ctrl+O"),
+            ("Quick Open (ir a archivo)", "Ctrl+P"),
+            ("Paleta de comandos", "Ctrl+Shift+P / F1"),
+            ("Guardar / cerrar pestaña", "Ctrl+S / Ctrl+W"),
+            ("Cambiar tema visual", "Ctrl+Shift+T"),
+            ("Alternar explorador / inferior", "Ctrl+B / Ctrl+J"),
+            ("Siguiente / anterior zona", "F6 / Shift+F6"),
+        ];
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
                         div()
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(4.))
-                            .bg(t.bg_subtle.to_gpui())
+                            .w(px(42.))
+                            .h(px(42.))
+                            .rounded(px(8.))
+                            .bg(t.bg_surface.to_gpui())
                             .border_1()
                             .border_color(t.border_subtle.to_gpui())
-                            .text_size(px(11.))
-                            .text_color(t.fg_muted.to_gpui())
-                            .child(SharedString::from(notice)),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path("icons/nexo-mark.svg")
+                                    .size(px(24.))
+                                    .text_color(t.accent_primary.to_gpui()),
+                            ),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.))
-                        .child(self.render_small_button(
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .text_color(t.fg_primary.to_gpui())
+                                            .child("Nexo IDE"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(t.bg_subtle.to_gpui())
+                                            .border_1()
+                                            .border_color(t.border_subtle.to_gpui())
+                                            .text_size(px(10.))
+                                            .text_color(t.fg_muted.to_gpui())
+                                            .child(concat!(
+                                                "v",
+                                                env!("CARGO_PKG_VERSION"),
+                                                " · Developer Preview"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.fg_secondary.to_gpui())
+                                    .child(if has_workspace {
+                                        "Workspace activo sin pestañas abiertas. Elige un archivo o crea uno nuevo."
+                                    } else {
+                                        "Editor nativo en Rust. Abre una carpeta o archivo para comenzar."
+                                    }),
+                            ),
+                    ),
+            );
+
+        let actions_card = div()
+            .flex_1()
+            .min_w(px(0.))
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(t.bg_surface.to_gpui())
+            .border_1()
+            .border_color(t.border_subtle.to_gpui())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.fg_primary.to_gpui())
+                    .child("Inicio rápido"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(!has_workspace, |col| {
+                        col.child(self.render_small_button(
                             "welcome-open-folder",
                             "Abrir carpeta… (Ctrl+O)",
                             true,
@@ -3694,38 +3886,41 @@ impl NexoShellView {
                             }),
                         ))
                         .child(self.render_small_button(
-                            "welcome-cmd-palette",
-                            "Paleta de comandos (F1)",
+                            "welcome-open-file",
+                            "Abrir archivo…",
                             false,
                             false,
                             cx.listener(|this, _: &MouseUpEvent, w, cx| {
-                                this.open_palette(PaletteMode::CommandPalette, w, cx);
+                                this.open_welcome_file_dialog(w, cx);
                             }),
-                        )),
-                )
-                .into_any_element(),
-            None => div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .text_size(px(13.))
-                .text_color(t.fg_secondary.to_gpui())
-                .child("Selecciona un archivo en el explorador o usa Quick Open (Ctrl+P).")
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.))
+                        ))
                         .child(self.render_small_button(
+                            "welcome-create-file",
+                            "Crear archivo",
+                            false,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                this.create_file_from_welcome(w, cx);
+                            }),
+                        ))
+                    })
+                    .when(has_workspace, |col| {
+                        col.child(self.render_small_button(
                             "empty-quick-open",
                             "Quick Open (Ctrl+P)",
                             true,
                             false,
                             cx.listener(|this, _: &MouseUpEvent, w, cx| {
                                 this.open_palette(PaletteMode::QuickOpen, w, cx);
+                            }),
+                        ))
+                        .child(self.render_small_button(
+                            "empty-create-file",
+                            "Crear archivo en el workspace",
+                            false,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                                this.create_file_from_welcome(w, cx);
                             }),
                         ))
                         .child(self.render_small_button(
@@ -3736,12 +3931,231 @@ impl NexoShellView {
                             cx.listener(|this, _: &MouseUpEvent, w, cx| {
                                 this.open_folder_dialog(w, cx);
                             }),
-                        )),
-                )
-                .into_any_element(),
-        };
+                        ))
+                    })
+                    .child(self.render_small_button(
+                        "welcome-cmd-palette",
+                        "Paleta de comandos (F1)",
+                        false,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                            this.open_palette(PaletteMode::CommandPalette, w, cx);
+                        }),
+                    ))
+                    .child(self.render_small_button(
+                        "welcome-open-settings",
+                        "Configuración y temas",
+                        false,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                            this.open_settings_from_welcome(w, cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.border_subtle.to_gpui())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.fg_primary.to_gpui())
+                            .child("Proyectos recientes"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .child("Sin proyectos recientes cargados (se habilitará tras integrar C-025 / A-025)."),
+                    ),
+            );
 
-        frame.child(viewport).into_any_element()
+        let mut theme_row = div().flex().flex_row().flex_wrap().gap(px(6.));
+        for (idx, theme_id) in ThemeId::ALL.into_iter().enumerate() {
+            let active = self.state.theme_id == theme_id;
+            theme_row = theme_row.child(self.render_small_button(
+                ("welcome-theme", idx),
+                theme_id.display_name(),
+                active,
+                false,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.apply_theme_id(theme_id, true, cx);
+                }),
+            ));
+        }
+
+        let mut shortcut_list = div().flex().flex_col().gap(px(5.));
+        for (label, keys) in shortcuts {
+            shortcut_list = shortcut_list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.fg_secondary.to_gpui())
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(t.bg_subtle.to_gpui())
+                            .border_1()
+                            .border_color(t.border_subtle.to_gpui())
+                            .text_size(px(10.))
+                            .text_color(t.fg_primary.to_gpui())
+                            .child(keys),
+                    ),
+            );
+        }
+
+        let info_card = div()
+            .flex_1()
+            .min_w(px(0.))
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(t.bg_surface.to_gpui())
+            .border_1()
+            .border_color(t.border_subtle.to_gpui())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.fg_primary.to_gpui())
+                            .child("Tema visual"),
+                    )
+                    .child(theme_row),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.border_subtle.to_gpui())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.fg_primary.to_gpui())
+                            .child("Atajos de teclado"),
+                    )
+                    .child(shortcut_list),
+            );
+
+        div()
+            .id("welcome-viewport")
+            .track_focus(&self.handles.editor)
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_hidden()
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(660.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(header)
+                    .when_some(self.welcome_open_error.clone(), |col, err| {
+                        col.child(
+                            div()
+                                .id("welcome-open-error")
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(6.))
+                                .bg(t.bg_subtle.to_gpui())
+                                .border_1()
+                                .border_color(t.status_danger.to_gpui())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(
+                                            svg()
+                                                .path("icons/warning.svg")
+                                                .size(px(14.))
+                                                .text_color(t.status_danger.to_gpui()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(t.fg_primary.to_gpui())
+                                                .child(SharedString::from(err)),
+                                        ),
+                                )
+                                .child(self.render_small_button(
+                                    "welcome-dismiss-error",
+                                    "Descartar",
+                                    false,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                        this.welcome_open_error = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    })
+                    .when_some(
+                        (!has_workspace)
+                            .then(|| self.empty_workspace_notice.clone())
+                            .flatten(),
+                        |col, notice| {
+                            col.child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(t.bg_subtle.to_gpui())
+                                    .border_1()
+                                    .border_color(t.border_subtle.to_gpui())
+                                    .text_size(px(11.))
+                                    .text_color(t.fg_muted.to_gpui())
+                                    .child(SharedString::from(notice)),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.))
+                            .child(actions_card)
+                            .child(info_card),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_document_banner(
@@ -7438,5 +7852,39 @@ mod tests {
                 .as_deref(),
             Some(Path::new("sub/NOTA.txt"))
         );
+    }
+
+    #[test]
+    fn welcome_screen_tokens_preserve_contrast_across_all_three_themes() {
+        use crate::theme::wcag_contrast_ratio;
+
+        for id in ThemeId::ALL {
+            let theme = Theme::builtin(id);
+            let t = &theme.tokens;
+            assert!(
+                wcag_contrast_ratio(t.fg_primary, t.bg_surface) >= 4.5,
+                "{id:?}: primary text on welcome card"
+            );
+            assert!(
+                wcag_contrast_ratio(t.fg_secondary, t.bg_surface) >= 4.5,
+                "{id:?}: secondary text on welcome card"
+            );
+            assert!(
+                wcag_contrast_ratio(t.fg_muted, t.bg_surface) >= 3.0,
+                "{id:?}: muted text on welcome card"
+            );
+            assert!(
+                wcag_contrast_ratio(t.accent_primary, t.bg_surface) >= 3.0,
+                "{id:?}: nexo mark accent on welcome card"
+            );
+            assert!(
+                wcag_contrast_ratio(t.fg_inverse, t.accent_primary) >= 3.0,
+                "{id:?}: primary CTA label on accent button"
+            );
+            assert!(
+                wcag_contrast_ratio(t.status_danger, t.bg_subtle) >= 3.0,
+                "{id:?}: open-project error banner on subtle surface"
+            );
+        }
     }
 }
