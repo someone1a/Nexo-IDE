@@ -1,0 +1,12 @@
+Nexo IDE Developer Preview 0.1.0 — Windows x64
+
+Abre Nexo IDE desde el Menú Inicio, el acceso directo opcional o nexo-app.exe.
+Para el ZIP, extrae todos los archivos en una carpeta de usuario antes de abrirlo.
+El editor no requiere Rust, Cargo, Node.js, Python, Git ni Visual Studio.
+
+Las sesiones se guardan bajo %LOCALAPPDATA%\Nexo IDE\sessions. La instalación
+y la desinstalación conservan ese directorio, los diagnósticos y los proyectos.
+Los registros de arranque se guardan bajo %LOCALAPPDATA%\Nexo IDE\logs.
+
+Usa un proyecto de prueba. Consulta la guía de pruebas privadas y comunica los
+errores voluntariamente por el canal privado indicado por el mantenedor.
