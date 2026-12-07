@@ -2,6 +2,8 @@
 
 mod history;
 
+pub mod syntax;
+
 pub use history::EditHistory;
 
 use std::io::{self, Write};
@@ -58,6 +60,11 @@ impl DocumentBuffer {
 
     pub fn len_bytes(&self) -> usize {
         self.text.len_bytes()
+    }
+
+    /// Shares the current text chunks with the syntax worker.
+    pub fn syntax_snapshot(&self) -> Rope {
+        self.text.clone()
     }
 
     pub fn line_count(&self) -> usize {
