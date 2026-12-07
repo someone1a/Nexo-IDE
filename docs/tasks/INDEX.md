@@ -34,17 +34,37 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [A-022-S01](A-022-S01.md) | Antigravity | DONE | [C-022-S01](C-022-S01.md) | 2 |
 | [A-022](A-022.md) | Antigravity | TODO | [A-021](A-021.md), [C-022](C-022.md) | 2 |
 | [C-023](C-023.md) | Codex | TODO | [A-022](A-022.md) | 2 |
+| [C-024](C-024.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [A-024](A-024.md) | Antigravity | TODO | [C-024](C-024.md), [A-020](A-020.md) | 2 |
+| [C-025](C-025.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [A-025](A-025.md) | Antigravity | TODO | [C-025](C-025.md), [A-010-S01](A-010-S01.md) | 2 |
+| [A-026](A-026.md) | Antigravity | TODO | [A-020](A-020.md) | 2 |
+| [A-027](A-027.md) | Antigravity | TODO | [A-026](A-026.md) | 2 |
 | [C-030](C-030.md) | Codex | TODO | [C-023](C-023.md) | 3 |
-| [A-030](A-030.md) | Antigravity | TODO | [C-030](C-030.md) | 3 |
+| [A-030](A-030.md) | Antigravity | TODO | [C-024](C-024.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [A-024](A-024.md) | Antigravity | TODO | [C-024](C-024.md), [A-020](A-020.md) | 2 |
+| [C-025](C-025.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [A-025](A-025.md) | Antigravity | TODO | [C-025](C-025.md), [A-010-S01](A-010-S01.md) | 2 |
+| [A-026](A-026.md) | Antigravity | TODO | [A-020](A-020.md) | 2 |
+| [A-027](A-027.md) | Antigravity | TODO | [A-026](A-026.md) | 2 |
+| [C-030](C-030.md) | 3 |
 | [C-031](C-031.md) | Codex | TODO | [C-023](C-023.md) | 3 |
 | [A-031](A-031.md) | Antigravity | TODO | [C-031](C-031.md), [A-030](A-030.md) | 3 |
 | [C-032](C-032.md) | Codex | TODO | [C-023](C-023.md) | 3 |
 | [A-032](A-032.md) | Antigravity | TODO | [C-032](C-032.md), [A-031](A-031.md) | 3 |
 | [C-033](C-033.md) | Codex | TODO | [A-032](A-032.md) | 3 |
+| [C-034](C-034.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-034](A-034.md) | Antigravity | TODO | [C-034](C-034.md) | 3 |
 | [C-040](C-040.md) | Codex | TODO | [C-033](C-033.md) | 4 |
-| [A-040](A-040.md) | Antigravity | TODO | [C-040](C-040.md) | 4 |
-| [C-041](C-041.md) | Codex | TODO | [C-040](C-040.md) | 4 |
-| [C-042](C-042.md) | Codex | TODO | [C-040](C-040.md) | 4 |
+| [A-040](A-040.md) | Antigravity | TODO | [C-034](C-034.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-034](A-034.md) | Antigravity | TODO | [C-034](C-034.md) | 3 |
+| [C-040](C-040.md) | 4 |
+| [C-041](C-041.md) | Codex | TODO | [C-034](C-034.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-034](A-034.md) | Antigravity | TODO | [C-034](C-034.md) | 3 |
+| [C-040](C-040.md) | 4 |
+| [C-042](C-042.md) | Codex | TODO | [C-034](C-034.md) | Codex | TODO | [C-023](C-023.md) | 3 |
+| [A-034](A-034.md) | Antigravity | TODO | [C-034](C-034.md) | 3 |
+| [C-040](C-040.md) | 4 |
 | [C-043](C-043.md) | Codex | TODO | [C-041](C-041.md) | 4 |
 | [A-041](A-041.md) | Antigravity | TODO | [A-040](A-040.md), [C-043](C-043.md) | 4 |
 | [C-044](C-044.md) | Codex | TODO | [A-041](A-041.md) | 4 |
@@ -64,6 +84,10 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [C-062](C-062.md) | Codex | TODO | [C-061](C-061.md) | 6 |
 
 ## Roadmap posterior al MVP
+
+- [Desarrollo web cotidiano](NEXO_WEB_WORKFLOW.md) — prioridades, experiencia de edición y flujos de trabajo.
+
+- [Nexo Formatter](NEXO_FORMATTER.md) — proveedores y contrato de formato.
 
 - [Nexo EDU](NEXO_EDU.md) — línea estratégica posterior a la terminal integrada.
 

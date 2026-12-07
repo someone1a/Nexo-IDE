@@ -23,3 +23,6 @@ Completar la comparación de latencia de edición/scroll con y sin resaltado sob
 Evaluar un modo de archivos grandes con fallback explícito a estilo base y límites medibles. En el fixture denso de Rust, el Working Set pasó de 90,78 a 247,44 MiB a 5 MiB y de 107,84 a 419,62 MiB a 10 MiB. Medir también la memoria después de desactivar y, si hace falta, añadir cancelación cooperativa al trabajo en curso. El consumo observado por sí solo no bloquea A-020.
 
 La reserva de Antigravity está vencida y conserva la entrega. Para corregir, hace falta confirmar el cese de la sesión propietaria y regularizarla mediante Recover.
+
+El usuario confirmó el cese de Antigravity. El 7 de diciembre se cotejaron los siete hashes congelados y se ejecutó Recover por el protocolo oficial para corregir exclusivamente la señal de reintento y verificar los criterios pendientes.
+
