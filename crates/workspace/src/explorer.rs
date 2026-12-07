@@ -2,17 +2,18 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
+use std::io::Write;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 
 use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
 use nexo_contracts::explorer::{
     ExplorerChange, ExplorerDirectoryIdentity, ExplorerEntryKind as Kind, ExplorerEntryStamp,
-    ExplorerMutation as Operation, ExplorerMutationError as Error,
+    ExplorerMutation as Operation, ExplorerMutationError as Error, ExplorerTarget,
 };
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -69,6 +70,67 @@ impl WorkspaceFiles {
         directory_identity(anchors.last().unwrap())
     }
 
+    /// Move a prepared entry to an existing, explicitly authorized recovery store.
+    ///
+    /// The returned directory contains `entry` and a UTF-16 original-path receipt.
+    /// The caller must arrange confirmation and protection of open documents.
+    pub fn move_explorer_entry_to_recovery(
+        &self,
+        target: &ExplorerTarget,
+        store: &Path,
+    ) -> Result<PathBuf, Error> {
+        let _guard = self
+            .writes
+            .lock()
+            .map_err(|_| Error::Io(io::ErrorKind::Other))?;
+        let (parent, name) = split_entry(&target.path)?;
+        let source_anchors = pin_directory(&self.root, parent).map_err(stale_path)?;
+        let source_parent = source_anchors.last().unwrap();
+        if directory_identity(source_parent)? != target.parent_identity {
+            return Err(Error::Conflict);
+        }
+        let source = checked_source(source_parent, name, target.kind, &target.stamp)?;
+
+        let destination_anchors = pin_local_recovery_store(store)?;
+        let destination = destination_anchors.last().unwrap();
+        let store_identity = directory_identity(destination)?;
+        if store_identity.volume != target.stamp.volume {
+            return Err(Error::Io(io::ErrorKind::CrossesDevices));
+        }
+        let workspace_identity = directory_identity(source_anchors.first().unwrap())?;
+        for ancestor in &destination_anchors {
+            if directory_identity(ancestor)? == workspace_identity {
+                return Err(Error::ProtectedPath);
+            }
+        }
+
+        let original = normalized_path(&source)?;
+        let slot = format!(
+            "removed-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        );
+        let slot_handle = create_entry(destination, OsStr::new(&slot), Kind::Directory)?;
+        let slot_dir = Dir::from_std_file(std::fs::File::from(slot_handle));
+        let mut receipt = slot_dir
+            .open_with(
+                "original-path.txt",
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(FILE_SHARE_READ),
+            )
+            .map_err(map_io)?;
+        let encoded: Vec<u8> = std::iter::once(0xFEFFu16)
+            .chain(original.as_os_str().encode_wide())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        receipt.write_all(&encoded).map_err(map_io)?;
+        receipt.sync_all().map_err(map_io)?;
+        rename_without_replace(&source, &slot_dir, OsStr::new("entry"))?;
+        Ok(store.join(slot))
+    }
+
     pub fn mutate_anchored_explorer_entry(
         &self,
         operation: Operation,
@@ -84,10 +146,7 @@ impl WorkspaceFiles {
                 split_entry(&target.path)?.0
             }
         };
-        let anchors = pin_directory(&self.root, parent).map_err(|error| match error {
-            Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
-            other => other,
-        })?;
+        let anchors = pin_directory(&self.root, parent).map_err(stale_path)?;
         let directory = anchors.last().unwrap();
         if directory_identity(directory)? != expected_parent {
             return Err(Error::Conflict);
@@ -260,6 +319,24 @@ fn pin_directory(root: &Dir, path: &Path) -> Result<Vec<Dir>, Error> {
     Ok(anchors)
 }
 
+fn pin_local_recovery_store(path: &Path) -> Result<Vec<Dir>, Error> {
+    let mut components = path.components();
+    let drive = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+            _ => return Err(Error::OutsideWorkspace),
+        },
+        _ => return Err(Error::OutsideWorkspace),
+    };
+    if components.next() != Some(Component::RootDir) || components.as_path().as_os_str().is_empty()
+    {
+        return Err(Error::OutsideWorkspace);
+    }
+    let drive_root = PathBuf::from(format!("{}:\\", char::from(drive)));
+    let root = Dir::open_ambient_dir(drive_root, cap_std::ambient_authority()).map_err(map_io)?;
+    pin_directory(&root, components.as_path())
+}
+
 fn options(access: u32) -> OpenOptions {
     let mut options = OpenOptions::new();
     options
@@ -296,10 +373,7 @@ fn checked_source(
         name,
         options(DELETE | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ),
     )
-    .map_err(|error| match error {
-        Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
-        other => other,
-    })?;
+    .map_err(stale_path)?;
     if stamp(&file)? != (kind, expected.clone()) {
         return Err(Error::Conflict);
     }
@@ -307,6 +381,13 @@ fn checked_source(
 }
 
 fn normalized_name(file: &File) -> Result<OsString, Error> {
+    normalized_path(file)?
+        .file_name()
+        .map(OsStr::to_owned)
+        .ok_or(Error::OutsideWorkspace)
+}
+
+fn normalized_path(file: &File) -> Result<PathBuf, Error> {
     let mut buffer = vec![0; 512];
     loop {
         // SAFETY: the live file owns the handle and the buffer is writable.
@@ -322,13 +403,16 @@ fn normalized_name(file: &File) -> Result<OsString, Error> {
             return Err(map_io(io::Error::last_os_error()));
         }
         if length < buffer.len() {
-            let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
-            return path
-                .file_name()
-                .map(OsStr::to_owned)
-                .ok_or(Error::OutsideWorkspace);
+            return Ok(PathBuf::from(OsString::from_wide(&buffer[..length])));
         }
         buffer.resize(length + 1, 0);
+    }
+}
+
+fn stale_path(error: Error) -> Error {
+    match error {
+        Error::NotFound | Error::UnsupportedEntry => Error::Conflict,
+        other => other,
     }
 }
 
@@ -463,6 +547,75 @@ mod tests {
     use super::*;
     use nexo_contracts::explorer::ExplorerTarget;
     use std::fs;
+
+    #[test]
+    fn managed_recovery_moves_a_nonempty_tree_and_records_its_original_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let store = temp.path().join("recovery");
+        fs::create_dir_all(root.join("données/nested")).unwrap();
+        fs::create_dir(&store).unwrap();
+        fs::write(root.join("données/nested/nota.txt"), b"original\r\n").unwrap();
+        fs::write(root.join(".nexo-save-removed-legacy"), b"legacy").unwrap();
+
+        let workspace = WorkspaceFiles::open(&root).unwrap();
+        let (source, _) = target(&workspace, "données");
+        let stored = workspace
+            .move_explorer_entry_to_recovery(&source, &store)
+            .unwrap();
+        assert_eq!(stored.parent(), Some(store.as_path()));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(root.join(".nexo-save-removed-legacy")).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(
+            fs::read(stored.join("entry/nested/nota.txt")).unwrap(),
+            b"original\r\n"
+        );
+        let receipt = fs::read(stored.join("original-path.txt")).unwrap();
+        assert_eq!(&receipt[..2], &[0xff, 0xfe]);
+        let path = String::from_utf16(
+            &receipt[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(Path::new(&path).ends_with(Path::new("project/données")));
+    }
+
+    #[test]
+    fn managed_recovery_rejects_inside_workspace_and_stale_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let inside = root.join("recovery");
+        let store = temp.path().join("recovery");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir(&store).unwrap();
+        fs::write(root.join("nota.txt"), b"original").unwrap();
+        let workspace = WorkspaceFiles::open(&root).unwrap();
+        let (source, _) = target(&workspace, "nota.txt");
+        assert_eq!(
+            workspace.move_explorer_entry_to_recovery(&source, &inside),
+            Err(Error::ProtectedPath)
+        );
+        assert_eq!(
+            workspace.move_explorer_entry_to_recovery(&source, &root),
+            Err(Error::ProtectedPath)
+        );
+        fs::write(root.join("nota.txt"), b"changed").unwrap();
+        assert_eq!(
+            workspace.move_explorer_entry_to_recovery(&source, &store),
+            Err(Error::Conflict)
+        );
+        assert_eq!(fs::read(root.join("nota.txt")).unwrap(), b"changed");
+        assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
 
     fn target(
         workspace: &WorkspaceFiles,
