@@ -6,11 +6,12 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, size,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point,
+    prelude::*, px, size,
 };
 
 use crate::editor::EditorModel;
+use crate::syntax::{SyntaxDispatch, SyntaxSession, SyntaxTarget, resolve_line_color_runs};
 use crate::theme::Theme;
 
 actions!(
@@ -107,6 +108,8 @@ pub struct EditorView {
     pub focus_handle: FocusHandle,
     is_selecting: bool,
     last_snapshot: Option<LayoutSnapshot>,
+    syntax: SyntaxSession,
+    syntax_wait_epoch: u64,
 }
 
 impl EditorView {
@@ -117,6 +120,8 @@ impl EditorView {
             focus_handle,
             is_selecting: false,
             last_snapshot: None,
+            syntax: SyntaxSession::default(),
+            syntax_wait_epoch: 0,
         }
     }
 
@@ -127,12 +132,79 @@ impl EditorView {
             focus_handle,
             is_selecting: false,
             last_snapshot: None,
+            syntax: SyntaxSession::default(),
+            syntax_wait_epoch: 0,
         }
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    pub fn set_syntax_target(&mut self, target: Option<SyntaxTarget>, cx: &mut Context<Self>) {
+        if self.syntax.activate(target, &mut self.model) {
+            self.syntax_wait_epoch = self.syntax_wait_epoch.saturating_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn deactivate_syntax(&mut self, cx: &mut Context<Self>) {
+        if self.syntax.is_active() {
+            self.syntax.deactivate(&mut self.model);
+            self.syntax_wait_epoch = self.syntax_wait_epoch.saturating_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn active_syntax_workers(&self) -> usize {
+        usize::from(self.syntax.is_active())
+    }
+
+    fn sync_syntax_for_viewport(&mut self, visible_bytes: Range<usize>, cx: &mut Context<Self>) {
+        let Some(dispatch) = self
+            .syntax
+            .sync_and_request_viewport(&mut self.model, visible_bytes)
+        else {
+            return;
+        };
+        let epoch = self.syntax_wait_epoch;
+        match dispatch {
+            SyntaxDispatch::Viewport(vp) => {
+                let task = cx.background_spawn(async move { vp.ticket.recv() });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await.ok();
+                    let _ = this.update(cx, |view, cx| {
+                        if view.syntax_wait_epoch == epoch
+                            && view.syntax.finish_viewport(
+                                &mut view.model,
+                                vp.version,
+                                vp.viewport_seq,
+                                vp.bytes,
+                                result,
+                            )
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            SyntaxDispatch::Wakeup(ticket) => {
+                let task = cx.background_spawn(async move {
+                    let _ = ticket.recv();
+                });
+                cx.spawn(async move |this, cx| {
+                    task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.syntax_wait_epoch == epoch {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     pub fn viewport_lines(&self) -> usize {
@@ -581,17 +653,33 @@ impl Element for EditorCanvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let view = self.editor.read(cx);
-        let t = &view.theme.tokens;
         let line_height = 20.0_f32;
         let font_size = px(14.0);
+        let (visible, visible_bytes) = {
+            let view = self.editor.read(cx);
+            let visible = view
+                .model
+                .visible_line_range(f32::from(bounds.size.height), line_height);
+            let bytes = if visible.start < visible.end {
+                let start = view.model.line_span(visible.start).content.start;
+                let end = view.model.line_span(visible.end - 1).full_end;
+                start..end
+            } else {
+                0..0
+            };
+            (visible, bytes)
+        };
+        self.editor.update(cx, |view, cx| {
+            view.sync_syntax_for_viewport(visible_bytes, cx);
+        });
+
+        let view = self.editor.read(cx);
+        let t = &view.theme.tokens;
         let total_lines = view.model.line_count();
         let digits = total_lines.max(1).ilog10() as usize + 1;
         let gutter_width = ((digits.max(2) as f32) * 9.0 + 28.0).max(52.0);
         let text_left = bounds.left() + px(gutter_width + 12.0);
-        let visible = view
-            .model
-            .visible_line_range(f32::from(bounds.size.height), line_height);
+        let current_rev = view.model.revision().0;
 
         let selection = view.model.selection_range();
         let marked = view.model.marked_range();
@@ -653,11 +741,13 @@ impl Element for EditorCanvas {
                     .shape_line(num_label, px(12.0), &[gutter_run], None);
 
             let display = SharedString::from(line_text.to_string());
-            let content_runs = build_line_runs(
+            let line_captures = view.syntax.captures_for_line(current_rev, &span.content);
+            let content_runs = resolve_line_color_runs(
                 span.content.clone(),
+                line_captures,
                 marked.as_ref(),
                 font.clone(),
-                t.fg_primary.to_gpui().into(),
+                t,
             );
             let content_shaped =
                 window
@@ -779,73 +869,6 @@ impl Element for EditorCanvas {
             });
         });
     }
-}
-
-fn build_line_runs(
-    line_span: Range<usize>,
-    marked: Option<&Range<usize>>,
-    font: gpui::Font,
-    color: gpui::Hsla,
-) -> Vec<TextRun> {
-    let line_len = line_span.len();
-    if line_len == 0 {
-        return Vec::new();
-    }
-    let Some(m) = marked else {
-        return vec![TextRun {
-            len: line_len,
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    };
-    if m.end <= line_span.start || m.start >= line_span.end {
-        return vec![TextRun {
-            len: line_len,
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    }
-    let m_start = m.start.saturating_sub(line_span.start).min(line_len);
-    let m_end = m.end.saturating_sub(line_span.start).min(line_len);
-    vec![
-        TextRun {
-            len: m_start,
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        },
-        TextRun {
-            len: m_end - m_start,
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: Some(UnderlineStyle {
-                color: Some(color),
-                thickness: px(1.0),
-                wavy: false,
-            }),
-            strikethrough: None,
-        },
-        TextRun {
-            len: line_len - m_end,
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        },
-    ]
-    .into_iter()
-    .filter(|r| r.len > 0)
-    .collect()
 }
 
 impl Render for EditorView {

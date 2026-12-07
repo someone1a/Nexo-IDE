@@ -19,6 +19,7 @@ pub mod gpui_editor;
 pub mod gpui_shell;
 pub mod palette;
 pub mod shell;
+pub mod syntax;
 pub mod tabs;
 pub mod text_input;
 pub mod theme;

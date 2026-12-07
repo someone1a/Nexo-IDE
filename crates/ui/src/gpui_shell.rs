@@ -38,6 +38,7 @@ use crate::shell::{
     ACTIVITY_RAIL_WIDTH, BottomTab, FocusZone, MIN_EDITOR_WIDTH, SPLITTER_HIT_PX,
     STATUS_BAR_HEIGHT, ShellState, SidebarView, SplitterTarget, TITLE_BAR_HEIGHT,
 };
+use crate::syntax::SyntaxTarget;
 use crate::tabs::{
     DocumentSyncState, ReloadCompletionEffect, SaveCompletionEffect, TabId, TabManager,
     describe_service_error,
@@ -1211,6 +1212,7 @@ impl NexoShellView {
             let target_id = tab.id;
             self.tabs.activate(target_id);
         }
+        self.sync_active_syntax(cx);
 
         if !self.tabs.tabs.is_empty() {
             self.state.focus_zone = FocusZone::EditorArea;
@@ -1481,6 +1483,29 @@ impl NexoShellView {
         self.editors.get(&id)
     }
 
+    fn sync_active_syntax(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.tabs.active;
+        let active_target = active_id.and_then(|id| {
+            let tab = self.tabs.tab(id)?;
+            let path = tab
+                .relative_path
+                .as_deref()
+                .or_else(|| Some(Path::new(&tab.title)));
+            SyntaxTarget::from_path(tab.id.0, tab.model_generation, path)
+        });
+
+        for (&tab_id, editor) in &self.editors {
+            if Some(tab_id) != active_id {
+                editor.update(cx, |ed, cx| ed.deactivate_syntax(cx));
+            }
+        }
+        if let Some(id) = active_id
+            && let Some(editor) = self.editors.get(&id)
+        {
+            editor.update(cx, |ed, cx| ed.set_syntax_target(active_target, cx));
+        }
+    }
+
     fn focus_active_zone(&self, window: &mut Window, cx: &App) {
         if let Some(dlg) = &self.explorer_dialog {
             if dlg.is_text_input() {
@@ -1643,6 +1668,7 @@ impl NexoShellView {
         if focus_editor {
             self.state.focus_zone = FocusZone::EditorArea;
         }
+        self.sync_active_syntax(cx);
         if persist {
             self.schedule_persist_state(cx);
         }
@@ -1666,6 +1692,7 @@ impl NexoShellView {
         }
         if let Some(existing) = self.tabs.find_by_path(&rel) {
             self.tabs.activate(existing);
+            self.sync_active_syntax(cx);
             if focus_editor {
                 self.state.focus_zone = FocusZone::EditorArea;
             }
@@ -1900,6 +1927,7 @@ impl NexoShellView {
                 match effect {
                     ReloadCompletionEffect::IgnoredStale => return,
                     ReloadCompletionEffect::ReplacedBuffer { .. } => {
+                        view.sync_active_syntax(cx);
                         view.status_notice = Some("Archivo recargado desde disco.".into());
                     }
                     ReloadCompletionEffect::PreservedLocalEditsOnRevisionChange => {
@@ -1927,6 +1955,7 @@ impl NexoShellView {
             .is_some_and(|ed| ed.read(cx).model.is_dirty());
         if self.tabs.request_close(tab_id, dirty) {
             self.editors.remove(&tab_id);
+            self.sync_active_syntax(cx);
             self.schedule_persist_state(cx);
         }
         cx.notify();
@@ -1938,6 +1967,7 @@ impl NexoShellView {
         }
         self.tabs.force_close(tab_id);
         self.editors.remove(&tab_id);
+        self.sync_active_syntax(cx);
         self.schedule_persist_state(cx);
         cx.notify();
     }
@@ -1966,6 +1996,7 @@ impl NexoShellView {
                 break;
             }
         }
+        self.sync_active_syntax(cx);
         if closed_any {
             self.schedule_persist_state(cx);
         }
@@ -2268,11 +2299,13 @@ impl NexoShellView {
             }
             IdeCommandId::NextDocumentTab => {
                 if self.tabs.cycle_tab(true).is_some() {
+                    self.sync_active_syntax(cx);
                     self.schedule_persist_state(cx);
                 }
             }
             IdeCommandId::PrevDocumentTab => {
                 if self.tabs.cycle_tab(false).is_some() {
+                    self.sync_active_syntax(cx);
                     self.schedule_persist_state(cx);
                 }
             }
@@ -2293,6 +2326,7 @@ impl NexoShellView {
             .then_some(tab.id)
         }) {
             self.tabs.activate(alert_id);
+            self.sync_active_syntax(cx);
             self.state.focus_zone = FocusZone::EditorArea;
             self.schedule_persist_state(cx);
             self.focus_active_zone(window, cx);
@@ -2413,6 +2447,7 @@ impl NexoShellView {
 
     fn on_next_doc_tab(&mut self, _: &NextDocumentTab, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.cycle_tab(true).is_some() {
+            self.sync_active_syntax(cx);
             self.schedule_persist_state(cx);
             self.focus_active_zone(w, cx);
             cx.notify();
@@ -2421,6 +2456,7 @@ impl NexoShellView {
 
     fn on_prev_doc_tab(&mut self, _: &PrevDocumentTab, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.cycle_tab(false).is_some() {
+            self.sync_active_syntax(cx);
             self.schedule_persist_state(cx);
             self.focus_active_zone(w, cx);
             cx.notify();
@@ -3460,6 +3496,7 @@ impl NexoShellView {
                         cx.listener(move |this, _: &MouseUpEvent, w, cx| {
                             this.context_menu = None;
                             this.tabs.activate(tab_id_click);
+                            this.sync_active_syntax(cx);
                             this.state.focus_zone = FocusZone::EditorArea;
                             this.schedule_persist_state(cx);
                             this.focus_active_zone(w, cx);
@@ -3470,6 +3507,7 @@ impl NexoShellView {
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             this.tabs.activate(tab_id_ctx);
+                            this.sync_active_syntax(cx);
                             this.context_menu = Some(ContextMenuState {
                                 position: ev.position,
                                 target: ContextMenuTarget::DocumentTab { tab_id: tab_id_ctx },
@@ -5780,6 +5818,7 @@ impl NexoShellView {
                         .is_some_and(|&(doc_gen, _)| tab.model_generation == doc_gen)
                 });
                 self.explorer.apply_rename(&from, &to);
+                self.sync_active_syntax(cx);
                 let parent = to.parent().unwrap_or(Path::new("")).to_path_buf();
                 self.refresh_explorer_dir(parent, cx);
                 self.refresh_quick_open_index(cx);
@@ -5814,6 +5853,7 @@ impl NexoShellView {
                 for id in closed_ids {
                     self.editors.remove(&id);
                 }
+                self.sync_active_syntax(cx);
                 self.explorer.apply_remove(&path);
                 let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
                 self.refresh_explorer_dir(parent, cx);

@@ -1,11 +1,27 @@
 //! Pure editor view-model integrating `nexo-editor-core` (`DocumentBuffer`, `EditHistory`)
 //! with grapheme-aware cursor/selection movement, line virtualization, and UTF-16 IME mapping.
 
+use std::io;
 use std::ops::Range;
 
 use nexo_contracts::{Edit, Revision, ServiceError, TextRange};
+use nexo_editor_core::syntax::worker::{Request, SyntaxWorker, Ticket};
+use nexo_editor_core::syntax::{Syntax, Version};
 use nexo_editor_core::{DocumentBuffer, EditHistory, Position, Selection};
 use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelChange {
+    Edit {
+        base_revision: u64,
+        next_revision: u64,
+        bytes: Range<usize>,
+        replacement: String,
+    },
+    Snapshot {
+        revision: u64,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LineEnding {
@@ -49,6 +65,8 @@ pub struct EditorModel {
     marked_range: Option<Range<usize>>,
     preferred_grapheme_col: Option<usize>,
     read_only: bool,
+    track_syntax_changes: bool,
+    pending_syntax_changes: Vec<ModelChange>,
     pub scroll_top_line: usize,
     pub scroll_x: f32,
 }
@@ -75,6 +93,8 @@ impl EditorModel {
             marked_range: None,
             preferred_grapheme_col: None,
             read_only,
+            track_syntax_changes: false,
+            pending_syntax_changes: Vec::new(),
             scroll_top_line: 0,
             scroll_x: 0.0,
         };
@@ -117,6 +137,78 @@ impl EditorModel {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub fn set_track_syntax_changes(&mut self, enabled: bool) {
+        self.track_syntax_changes = enabled;
+        if !enabled {
+            self.pending_syntax_changes.clear();
+        }
+    }
+
+    pub fn take_syntax_changes(&mut self) -> Vec<ModelChange> {
+        std::mem::take(&mut self.pending_syntax_changes)
+    }
+
+    pub fn spawn_syntax_worker(
+        &self,
+        syntax: Syntax,
+        version: Version,
+        queue_capacity: usize,
+    ) -> io::Result<(SyntaxWorker, Ticket)> {
+        SyntaxWorker::spawn(
+            syntax,
+            version,
+            self.history.buffer().syntax_snapshot(),
+            queue_capacity,
+        )
+    }
+
+    pub fn syntax_snapshot_request(&self, version: Version) -> Request {
+        Request::Snapshot {
+            version,
+            rope: self.history.buffer().syntax_snapshot(),
+        }
+    }
+
+    fn record_syntax_edit(
+        &mut self,
+        base_revision: u64,
+        next_revision: u64,
+        bytes: Range<usize>,
+        replacement: &str,
+    ) {
+        if !self.track_syntax_changes || next_revision == base_revision {
+            return;
+        }
+        const MAX_PENDING_SYNTAX_DELTAS: usize = 32;
+        if self.pending_syntax_changes.len() >= MAX_PENDING_SYNTAX_DELTAS
+            || matches!(
+                self.pending_syntax_changes.last(),
+                Some(ModelChange::Snapshot { .. })
+            )
+        {
+            self.pending_syntax_changes.clear();
+            self.pending_syntax_changes.push(ModelChange::Snapshot {
+                revision: next_revision,
+            });
+        } else {
+            self.pending_syntax_changes.push(ModelChange::Edit {
+                base_revision,
+                next_revision,
+                bytes,
+                replacement: replacement.to_owned(),
+            });
+        }
+    }
+
+    fn record_syntax_snapshot(&mut self, revision: u64) {
+        if !self.track_syntax_changes {
+            return;
+        }
+        self.pending_syntax_changes.clear();
+        self.pending_syntax_changes
+            .push(ModelChange::Snapshot { revision });
     }
 
     pub fn mark_saved(&mut self) -> Result<(), ServiceError> {
@@ -365,6 +457,7 @@ impl EditorModel {
             self.marked_range = None;
             self.sync_snapshot();
             self.clamp_selection();
+            self.record_syntax_snapshot(self.history.revision().0);
         }
         Ok(changed)
     }
@@ -378,6 +471,7 @@ impl EditorModel {
             self.marked_range = None;
             self.sync_snapshot();
             self.clamp_selection();
+            self.record_syntax_snapshot(self.history.revision().0);
         }
         Ok(changed)
     }
@@ -393,12 +487,13 @@ impl EditorModel {
         let expected = self.history.revision();
         let start = range.start;
         let edit = Edit {
-            range: TextRange(range),
+            range: TextRange(range.clone()),
             replacement: replacement.to_owned(),
         };
-        self.history.apply_transaction(expected, &[edit])?;
+        let next_rev = self.history.apply_transaction(expected, &[edit])?;
         self.marked_range = None;
         self.sync_snapshot();
+        self.record_syntax_edit(expected.0, next_rev.0, range, replacement);
         let next_pos = (start + replacement.len()).min(self.snapshot.len());
         let snapped = self.snap_byte_to_boundary(next_pos);
         self.anchor = snapped;
