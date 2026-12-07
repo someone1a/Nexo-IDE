@@ -7,7 +7,9 @@ use nexo_contracts::explorer::{
     ExplorerMutation, ExplorerMutationError, ExplorerMutationResult, ExplorerMutations,
     ExplorerTarget,
 };
+use nexo_contracts::recent::RecentWorkspaceService;
 use nexo_contracts::{ServiceError, WorkspaceId};
+use nexo_settings::recent::RecentWorkspaces;
 use nexo_settings::{Preferences, Session, State};
 use nexo_ui::explorer::{
     OpenedWorkspaceFile, SaveFailure, SaveOutcome, WorkspaceBackend, WorkspaceEntry,
@@ -28,6 +30,30 @@ pub struct DesktopSession {
     pub active_tab: Option<usize>,
     pub skipped: Vec<PathBuf>,
     pub diagnostic: Option<io::Error>,
+}
+
+pub struct DesktopRecentWorkspaces(RecentWorkspaces);
+
+impl DesktopRecentWorkspaces {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self(RecentWorkspaces::new(state_dir))
+    }
+
+    /// Call off the GUI thread once the workspace has been accepted.
+    pub fn record_accepted(&self, root: &Path) -> io::Result<()> {
+        self.0.record_opened(root)?;
+        Ok(())
+    }
+}
+
+impl RecentWorkspaceService for DesktopRecentWorkspaces {
+    fn list(&self) -> io::Result<Vec<PathBuf>> {
+        self.0.list()
+    }
+
+    fn forget(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.0.forget(path)
+    }
 }
 
 impl DesktopWorkspace {
@@ -576,25 +602,30 @@ pub fn production_config(
             state_dir.join("formatter-approvals"),
         ),
     ));
-    let open = Arc::new(move |root: &Path| load_workspace(root, &state_dir));
     if let Some(root) = initial_root {
-        match open(root) {
-            Ok(initial) => {
+        match load_workspace(root, &state_dir) {
+            Ok((canonical_root, initial)) => {
                 config.initial_backend = Some(initial.backend);
                 config.initial_state = initial.restored;
                 config.on_persist_state = initial.on_persist_state;
+                let recent = DesktopRecentWorkspaces::new(state_dir.clone());
+                if let Err(error) = recent.record_accepted(&canonical_root) {
+                    eprintln!("No se pudo registrar el workspace reciente: {error}");
+                }
             }
             Err(error) => config.empty_workspace_notice = Some(error),
         }
     }
-    config.open_workspace = Some(open);
+    config.open_workspace = Some(Arc::new(move |root: &Path| {
+        load_workspace(root, &state_dir).map(|(_, loaded)| loaded)
+    }));
     config
 }
 
 fn load_workspace(
     root: &Path,
     state_dir: &Path,
-) -> Result<nexo_ui::gpui_shell::LoadedWorkspaceLaunch, String> {
+) -> Result<(PathBuf, nexo_ui::gpui_shell::LoadedWorkspaceLaunch), String> {
     use nexo_ui::gpui_shell::{LoadedWorkspaceLaunch, RestoredWorkspaceState, ShellPreferences};
     use sha2::{Digest, Sha256};
     use std::os::windows::ffi::OsStrExt;
@@ -615,7 +646,7 @@ fn load_workspace(
     );
     let restored = workspace.restore();
     let writer = Arc::clone(&workspace);
-    Ok(LoadedWorkspaceLaunch {
+    let loaded = LoadedWorkspaceLaunch {
         backend: workspace,
         restored: RestoredWorkspaceState {
             preferences: ShellPreferences {
@@ -642,7 +673,8 @@ fn load_workspace(
                 )
                 .map_err(|error| error.to_string())
         })),
-    })
+    };
+    Ok((root, loaded))
 }
 
 #[cfg(test)]
@@ -656,6 +688,7 @@ mod launch_tests {
     fn production_launch_is_empty_and_reopening_restores_real_files_with_new_identity() {
         let root = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
+        let recent = DesktopRecentWorkspaces::new(config_dir.path().into());
         std::fs::write(root.path().join("real.txt"), "disco").unwrap();
         let config = production_config(None, config_dir.path().into(), ShellOptions::default());
         assert!(config.initial_backend.is_none());
@@ -664,6 +697,7 @@ mod launch_tests {
         assert!(!config_dir.path().join("formatter-approvals").exists());
         let open = config.open_workspace.unwrap();
         let first = open(root.path()).unwrap();
+        assert!(recent.list().unwrap().is_empty());
         let initial_id = first.backend.workspace_id();
         assert_ne!(initial_id, WorkspaceId(0));
         let persist = first.on_persist_state.unwrap();
@@ -689,6 +723,10 @@ mod launch_tests {
         assert_ne!(config.initial_backend.unwrap().workspace_id(), initial_id);
         assert_eq!(config.initial_state.tabs[0].text, "disco");
         assert_eq!(config.initial_state.active_tab, Some(0));
+        assert_eq!(
+            recent.list().unwrap(),
+            [root.path().canonicalize().unwrap()]
+        );
         assert_eq!(
             config.initial_state.preferences.theme.as_deref(),
             Some("nexo-daylight")
