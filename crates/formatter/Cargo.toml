@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 nexo-contracts = { path = "../contracts" }
+nexo-settings = { path = "../settings" }
+sha2 = "0.10"
 tempfile = "3"
 
 [dev-dependencies]

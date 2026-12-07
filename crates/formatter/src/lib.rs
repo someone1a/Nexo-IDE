@@ -1,5 +1,6 @@
 //! On-demand formatting with explicitly approved provider installations.
 
+pub mod approval;
 mod process;
 
 use std::{
@@ -96,6 +97,14 @@ impl Formatter {
         if !provider.supports(request.language) {
             return Err(FormatError::UnsupportedLanguage);
         }
+        self.submit_with(request, move |_| Ok(provider))
+    }
+
+    fn submit_with(
+        &self,
+        request: FormatRequest,
+        provider: impl FnOnce(&FormatRequest) -> Result<ApprovedProvider, FormatError> + Send + 'static,
+    ) -> Result<FormatTicket, FormatError> {
         if request.text.len() > MAX_INPUT {
             return Err(FormatError::Limit);
         }
@@ -110,7 +119,12 @@ impl Formatter {
         thread::Builder::new()
             .name("nexo-formatter".into())
             .spawn(move || {
-                let value = format_document(&root, provider, request, &worker_cancelled);
+                let value = provider(&request).and_then(|provider| {
+                    if !provider.supports(request.language) {
+                        return Err(FormatError::UnsupportedLanguage);
+                    }
+                    format_document(&root, provider, request, &worker_cancelled)
+                });
                 drop(slot);
                 let _ = send.try_send(value);
             })?;

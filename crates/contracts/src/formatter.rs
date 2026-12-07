@@ -53,11 +53,33 @@ pub enum FormatError {
     Stale,
     UnsupportedLanguage,
     UntrustedLocation,
+    ApprovalRequired,
     UnsupportedLineEndings,
     Limit,
     InvalidOutput,
     ProviderFailed(Option<i32>),
     Io(io::ErrorKind),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FormatProviderId {
+    Prettier,
+    Biome,
+}
+
+/// Wait only on a background task. Dropping an unfinished ticket cancels it.
+pub trait FormatJob: Send {
+    fn wait(self: Box<Self>) -> Result<FormatResult, FormatError>;
+}
+
+/// Application-injected service. Submission must not perform filesystem I/O
+/// on the caller's thread.
+pub trait FormatterService: Send + Sync {
+    fn submit(
+        &self,
+        provider: FormatProviderId,
+        request: FormatRequest,
+    ) -> Result<Box<dyn FormatJob>, FormatError>;
 }
 
 impl From<io::Error> for FormatError {

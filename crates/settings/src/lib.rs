@@ -1,5 +1,6 @@
 //! Local preferences and session state.
 
+pub mod formatters;
 pub mod recent;
 
 use std::fs::{self, File};
