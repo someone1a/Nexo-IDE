@@ -1,6 +1,10 @@
 //! Revisioned, document-only formatting. Providers never apply changes.
 
-use std::{io, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::{DocumentId, Edit, Revision, WorkspaceId};
 
@@ -67,6 +71,25 @@ pub enum FormatProviderId {
     Biome,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FormatterInstallation {
+    Prettier {
+        node: PathBuf,
+        cli: PathBuf,
+        package: PathBuf,
+    },
+    Biome {
+        executable: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FormatterApproval {
+    pub installation: FormatterInstallation,
+    pub version: String,
+    pub sha256: [u8; 32],
+}
+
 /// Wait only on a background task. Dropping an unfinished ticket cancels it.
 pub trait FormatJob: Send {
     fn wait(self: Box<Self>) -> Result<FormatResult, FormatError>;
@@ -75,6 +98,22 @@ pub trait FormatJob: Send {
 /// Application-injected service. Submission must not perform filesystem I/O
 /// on the caller's thread.
 pub trait FormatterService: Send + Sync {
+    /// Worker only. Hashes the selected installation without executing or approving it.
+    fn inspect(
+        &self,
+        installation: FormatterInstallation,
+        version: String,
+        workspace: Option<&Path>,
+    ) -> Result<FormatterApproval, FormatError>;
+
+    /// Worker only. Call after explicit consent for this exact inspected record.
+    /// The service revalidates the installation and fingerprint before persisting it.
+    fn approve(
+        &self,
+        approval: &FormatterApproval,
+        workspace: Option<&Path>,
+    ) -> Result<(), FormatError>;
+
     fn submit(
         &self,
         provider: FormatProviderId,

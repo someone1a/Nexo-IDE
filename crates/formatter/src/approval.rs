@@ -7,7 +7,8 @@ use std::{
 };
 
 use nexo_contracts::formatter::{
-    FormatError, FormatJob, FormatProviderId, FormatRequest, FormatResult, FormatterService,
+    FormatError, FormatJob, FormatProviderId, FormatRequest, FormatResult, FormatterApproval,
+    FormatterInstallation, FormatterService,
 };
 use nexo_settings::formatters::{self, Slot};
 pub use nexo_settings::formatters::{Approval, Installation};
@@ -66,6 +67,36 @@ impl LocalFormatterService {
 }
 
 impl FormatterService for LocalFormatterService {
+    fn inspect(
+        &self,
+        installation: FormatterInstallation,
+        version: String,
+        workspace: Option<&Path>,
+    ) -> Result<FormatterApproval, FormatError> {
+        let record = Self::inspect(stored_installation(&installation), version, workspace)?;
+        Ok(FormatterApproval {
+            installation,
+            version: record.version,
+            sha256: record.sha256,
+        })
+    }
+
+    fn approve(
+        &self,
+        approval: &FormatterApproval,
+        workspace: Option<&Path>,
+    ) -> Result<(), FormatError> {
+        Self::approve(
+            self,
+            &Approval {
+                installation: stored_installation(&approval.installation),
+                version: approval.version.clone(),
+                sha256: approval.sha256,
+            },
+            workspace,
+        )
+    }
+
     fn submit(
         &self,
         provider: FormatProviderId,
@@ -99,6 +130,19 @@ impl FormatterService for LocalFormatterService {
             Ok(installation)
         })?;
         Ok(Box::new(ticket))
+    }
+}
+
+fn stored_installation(installation: &FormatterInstallation) -> Installation {
+    match installation {
+        FormatterInstallation::Prettier { node, cli, package } => Installation::Prettier {
+            node: node.clone(),
+            cli: cli.clone(),
+            package: package.clone(),
+        },
+        FormatterInstallation::Biome { executable } => Installation::Biome {
+            executable: executable.clone(),
+        },
     }
 }
 
@@ -230,6 +274,32 @@ mod tests {
     };
 
     #[test]
+    fn biome_approval_rejects_a_changed_fingerprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("biome.exe");
+        fs::write(&executable, "never executable").unwrap();
+        let approvals = temp.path().join("approvals");
+        let local = LocalFormatterService::new(temp.path().join("runtime"), approvals.clone());
+        let service: &dyn FormatterService = &local;
+        let record = service
+            .inspect(
+                FormatterInstallation::Biome { executable },
+                "2.0.0".into(),
+                None,
+            )
+            .unwrap();
+        let mut altered = record.clone();
+        altered.sha256[0] ^= 1;
+        assert_eq!(
+            service.approve(&altered, None),
+            Err(FormatError::ApprovalRequired)
+        );
+        assert!(!approvals.exists());
+        service.approve(&record, None).unwrap();
+        assert!(formatters::load(&approvals, Slot::Biome).unwrap().is_some());
+    }
+
+    #[test]
     fn rejects_changed_prettier_package_before_starting_node() {
         let temp = tempfile::tempdir().unwrap();
         let package = temp.path().join("prettier");
@@ -240,15 +310,24 @@ mod tests {
         fs::write(&node, "never executable").unwrap();
         fs::write(&cli, "entry").unwrap();
         fs::write(&plugin, "built-in").unwrap();
-        let service =
+        let local =
             LocalFormatterService::new(temp.path().join("runtime"), temp.path().join("approvals"));
-        let record = LocalFormatterService::inspect(
-            Installation::Prettier { node, cli, package },
-            "3.6.2".into(),
-            None,
-        )
-        .unwrap();
+        let service: &dyn FormatterService = &local;
+        let record = service
+            .inspect(
+                FormatterInstallation::Prettier { node, cli, package },
+                "3.6.2".into(),
+                None,
+            )
+            .unwrap();
+        let approvals = temp.path().join("approvals");
+        assert!(!approvals.exists(), "inspection must not grant approval");
         service.approve(&record, None).unwrap();
+        let stored = formatters::load(&approvals, Slot::Prettier)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.version, record.version);
+        assert_eq!(stored.sha256, record.sha256);
         fs::write(plugin, "modified").unwrap();
         let ticket = service
             .submit(
@@ -271,6 +350,10 @@ mod tests {
         assert_eq!(
             service.approve(&record, None),
             Err(FormatError::ApprovalRequired)
+        );
+        assert_eq!(
+            formatters::load(&approvals, Slot::Prettier).unwrap(),
+            Some(stored)
         );
     }
 }
