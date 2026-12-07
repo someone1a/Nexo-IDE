@@ -2,6 +2,7 @@
 
 pub mod explorer;
 pub mod formatter;
+pub mod recent;
 
 use std::path::PathBuf;
 use std::sync::Arc;

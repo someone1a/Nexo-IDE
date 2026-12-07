@@ -1,5 +1,7 @@
 //! Local preferences and session state.
 
+pub mod recent;
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,28 +31,22 @@ pub struct State {
     pub session: Session,
 }
 
-#[derive(Deserialize)]
-struct StoredState {
+#[derive(Deserialize, Serialize)]
+struct StoredState<T> {
     version: u32,
-    state: State,
-}
-
-#[derive(Serialize)]
-struct StoredStateRef<'a> {
-    version: u32,
-    state: &'a State,
+    state: T,
 }
 
 /// Missing state uses defaults. Invalid or inaccessible state adds a diagnostic.
 pub fn load(path: &Path) -> (State, Option<io::Error>) {
-    match read(path) {
+    match read_versioned(path) {
         Ok(state) => (state, None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (State::default(), None),
         Err(error) => (State::default(), Some(error)),
     }
 }
 
-fn read(path: &Path) -> io::Result<State> {
+fn read_versioned<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_STATE_BYTES + 1)
@@ -61,7 +57,7 @@ fn read(path: &Path) -> io::Result<State> {
             "session exceeds size limit",
         ));
     }
-    let stored: StoredState = serde_json::from_slice(&bytes)?;
+    let stored: StoredState<T> = serde_json::from_slice(&bytes)?;
     if stored.version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -73,11 +69,15 @@ fn read(path: &Path) -> io::Result<State> {
 
 /// Save app-owned JSON through a synchronized temporary file beside the destination.
 pub fn save(path: &Path, state: &State) -> io::Result<()> {
+    save_versioned(path, state)
+}
+
+fn save_versioned(path: &Path, state: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let bytes = serde_json::to_vec(&StoredStateRef {
+    let bytes = serde_json::to_vec(&StoredState {
         version: VERSION,
         state,
     })?;
