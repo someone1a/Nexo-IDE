@@ -1,6 +1,6 @@
 # Índice de tareas
 
-El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está READY si todas sus dependencias están DONE.
+Una ficha está READY cuando sus dependencias de implementación están DONE. Los gates de producción se indican en las fichas. La prioridad inmediata está en [el hito Angular](NEXO_WEB_WORKFLOW.md).
 
 | ID | Propietario | Estado | Dependencias | Fase |
 | --- | --- | --- | --- | --- |
@@ -42,6 +42,7 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [C-025-S01](C-025-S01.md) | Codex | BLOCKED | [C-025](C-025.md) | 2 |
 | [A-025](A-025.md) | Antigravity | TODO | [C-025-S01](C-025-S01.md), [A-010-S01](A-010-S01.md) | 2 |
 | [A-026](A-026.md) | Antigravity | READY | [C-020](C-020.md) | 2 |
+| [A-027-S01](A-027-S01.md) | Antigravity | READY | [C-020](C-020.md) | 2 |
 | [A-027](A-027.md) | Antigravity | TODO | [A-026](A-026.md) | 2 |
 | [C-030](C-030.md) | Codex | TODO | [C-023](C-023.md) | 3 |
 | [A-030](A-030.md) | Antigravity | TODO | [C-030](C-030.md) | 3 |

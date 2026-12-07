@@ -26,3 +26,4 @@ La reserva de Antigravity está vencida y conserva la entrega. Para corregir, ha
 
 El usuario confirmó el cese de Antigravity. El 7 de diciembre se cotejaron los siete hashes congelados y se ejecutó Recover por el protocolo oficial para corregir exclusivamente la señal de reintento y verificar los criterios pendientes.
 
+Dictamen actualizado. La regresión de saturación y el delta de desconexión tienen evidencia. Las mediciones del candidato enlazado están en A-020.md. Sigue pendiente el cambio rápido de pestañas en escritorio y una medición evento-frame reproducible en un candidato trazable. Se mantiene REVIEW.
