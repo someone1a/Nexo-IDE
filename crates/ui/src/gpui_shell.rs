@@ -2957,11 +2957,7 @@ impl NexoShellView {
                     false,
                     cx.listener(|this, _: &MouseUpEvent, w, cx| {
                         let parent = this.explorer.target_parent_for_create();
-                        this.open_explorer_create_dialog(
-                            ExplorerDialogKind::CreateFile { parent },
-                            w,
-                            cx,
-                        );
+                        this.open_explorer_create_dialog(parent, false, w, cx);
                     }),
                 ))
                 .child(self.icon_toggle_button(
@@ -2970,11 +2966,7 @@ impl NexoShellView {
                     false,
                     cx.listener(|this, _: &MouseUpEvent, w, cx| {
                         let parent = this.explorer.target_parent_for_create();
-                        this.open_explorer_create_dialog(
-                            ExplorerDialogKind::CreateFolder { parent },
-                            w,
-                            cx,
-                        );
+                        this.open_explorer_create_dialog(parent, true, w, cx);
                     }),
                 ))
                 .child(self.icon_toggle_button(
@@ -4393,13 +4385,7 @@ impl NexoShellView {
                         "Nuevo archivo…",
                         Box::new(cx.listener(move |this, _: &MouseUpEvent, w, cx| {
                             this.context_menu = None;
-                            this.open_explorer_create_dialog(
-                                ExplorerDialogKind::CreateFile {
-                                    parent: p_new_file.clone(),
-                                },
-                                w,
-                                cx,
-                            );
+                            this.open_explorer_create_dialog(p_new_file.clone(), false, w, cx);
                         })),
                     ))
                     .child(make_entry(
@@ -4407,13 +4393,7 @@ impl NexoShellView {
                         "Nueva carpeta…",
                         Box::new(cx.listener(move |this, _: &MouseUpEvent, w, cx| {
                             this.context_menu = None;
-                            this.open_explorer_create_dialog(
-                                ExplorerDialogKind::CreateFolder {
-                                    parent: p_new_dir.clone(),
-                                },
-                                w,
-                                cx,
-                            );
+                            this.open_explorer_create_dialog(p_new_dir.clone(), true, w, cx);
                         })),
                     ))
                     .child(make_entry(
@@ -5357,7 +5337,8 @@ impl NexoShellView {
 
     fn open_explorer_create_dialog(
         &mut self,
-        kind: ExplorerDialogKind,
+        parent: PathBuf,
+        folder: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5369,7 +5350,7 @@ impl NexoShellView {
             cx.notify();
             return;
         }
-        let Some(backend) = self.backend.as_ref() else {
+        let Some(backend) = self.backend.clone() else {
             self.open_folder_dialog(window, cx);
             return;
         };
@@ -5379,13 +5360,45 @@ impl NexoShellView {
             cx.notify();
             return;
         }
-        let state = ExplorerDialogState::new(kind);
-        let initial = state.input.clone();
-        self.explorer_input
-            .update(cx, |inp, cx| inp.set_text(initial, false, cx));
-        self.explorer_dialog = Some(state);
-        self.explorer_input.read(cx).focus_handle(cx).focus(window);
-        cx.notify();
+        self.explorer_op_seq += 1;
+        let op_seq = self.explorer_op_seq;
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        let task = cx.background_spawn(async move {
+            let mutations = backend.explorer_mutations().ok_or_else(|| {
+                "El backend actual no soporta mutaciones del explorador.".to_string()
+            })?;
+            ExplorerDialogKind::prepare_create(mutations, expected_ws.0, parent, folder)
+                .map_err(|err| describe_explorer_mutation_error(&err))
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|app| {
+                let _ = window_handle.update(app, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if !view.is_workspace_current(expected_ws)
+                            || op_seq != view.explorer_op_seq
+                            || view.is_workspace_or_exit_transition_active()
+                            || view.active_explorer_mutation.is_some()
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(kind) => {
+                                view.explorer_input.update(cx, |input, cx| {
+                                    input.set_text(String::new(), false, cx);
+                                });
+                                view.explorer_dialog = Some(ExplorerDialogState::new(kind));
+                                view.explorer_input.read(cx).focus_handle(cx).focus(window);
+                            }
+                            Err(message) => view.status_notice = Some(message),
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
     }
 
     fn prepare_explorer_target_dialog(
@@ -5511,8 +5524,8 @@ impl NexoShellView {
         };
         let kind = dlg.kind.clone();
         match &kind {
-            ExplorerDialogKind::CreateFile { parent }
-            | ExplorerDialogKind::CreateFolder { parent } => {
+            ExplorerDialogKind::CreateFile { parent, .. }
+            | ExplorerDialogKind::CreateFolder { parent, .. } => {
                 let mut check_path = parent.clone();
                 if !check_path.as_os_str().is_empty()
                     && let Some(msg) = check_ambiguous_explorer_paths(&self.tabs, &check_path)
@@ -5590,8 +5603,8 @@ impl NexoShellView {
         let mut locked_paths = Vec::new();
         let mut tab_snapshots = HashMap::new();
         match &kind {
-            ExplorerDialogKind::CreateFile { parent }
-            | ExplorerDialogKind::CreateFolder { parent } => {
+            ExplorerDialogKind::CreateFile { parent, .. }
+            | ExplorerDialogKind::CreateFolder { parent, .. } => {
                 if let Some(first) = segments.first() {
                     let p = if parent.as_os_str().is_empty() {
                         PathBuf::from(first)
@@ -5745,7 +5758,7 @@ impl NexoShellView {
             return;
         }
         match res.change {
-            ExplorerChange::Created { path, kind } => {
+            ExplorerChange::Created { path, kind, .. } => {
                 self.explorer.invalidate_dir_and_descendants(&path);
                 self.explorer.expand_ancestors(&path);
                 let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -5853,7 +5866,7 @@ impl NexoShellView {
         let is_remove = matches!(dlg.kind, ExplorerDialogKind::ConfirmRemove { .. });
 
         let (title, subtitle, confirm_label) = match &dlg.kind {
-            ExplorerDialogKind::CreateFile { parent } => (
+            ExplorerDialogKind::CreateFile { parent, .. } => (
                 "Nuevo archivo",
                 format!(
                     "Carpeta destino: {}",
@@ -5865,7 +5878,7 @@ impl NexoShellView {
                 ),
                 "Crear archivo",
             ),
-            ExplorerDialogKind::CreateFolder { parent } => (
+            ExplorerDialogKind::CreateFolder { parent, .. } => (
                 "Nueva carpeta",
                 format!(
                     "Carpeta destino: {} (admite rutas anidadas ej. assets/images)",

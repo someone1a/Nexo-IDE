@@ -33,6 +33,48 @@ fn enable_windows_case_sensitivity(dir: &Path) {
 }
 
 #[test]
+fn prepared_create_rejects_a_replaced_parent_for_files_and_nested_folders() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("src/existing")).unwrap();
+    fs::create_dir_all(root.join("replacement/existing")).unwrap();
+    fs::write(root.join("src/original.txt"), "original").unwrap();
+    fs::write(root.join("replacement/replacement.txt"), "replacement").unwrap();
+    let ws = DesktopWorkspace::open(&root, temp.path().join("state.json")).unwrap();
+    let id = ws.workspace_id();
+    let mutations = ws.explorer_mutations().unwrap();
+    let file = ExplorerDialogKind::prepare_create(mutations, id, "src".into(), false).unwrap();
+    let nested = ExplorerDialogKind::prepare_create(mutations, id, "src".into(), true).unwrap();
+
+    fs::rename(root.join("src"), root.join("original")).unwrap();
+    fs::rename(root.join("replacement"), root.join("src")).unwrap();
+    assert_eq!(
+        execute_explorer_mutation_sync(mutations, id, file, vec!["new.txt".into()]),
+        Err(ExplorerMutationError::Conflict)
+    );
+    let names = vec!["existing".into(), "new".into(), "leaf".into()];
+    assert_eq!(
+        execute_explorer_mutation_sync(mutations, id, nested, names.clone()),
+        Err(ExplorerMutationError::Conflict)
+    );
+    assert!(!root.join("src/new.txt").exists());
+    assert!(!root.join("src/existing/new").exists());
+    assert!(!root.join("original/existing/new").exists());
+    assert_eq!(
+        fs::read(root.join("original/original.txt")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(root.join("src/replacement.txt")).unwrap(),
+        b"replacement"
+    );
+
+    let fresh = ExplorerDialogKind::prepare_create(mutations, id, "src".into(), true).unwrap();
+    execute_explorer_mutation_sync(mutations, id, fresh, names).unwrap();
+    assert!(root.join("src/existing/new/leaf").is_dir());
+}
+
+#[test]
 fn desktop_bridge_rejects_replaced_parent_with_same_source_stamp() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
@@ -94,13 +136,9 @@ fn acceptance_creates_project_tree_writes_renames_recovers_and_verifies_disk() {
     let res_html = execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::new(),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), false).unwrap(),
         validate_explorer_input(
-            &ExplorerDialogKind::CreateFile {
-                parent: PathBuf::new(),
-            },
+            &ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), false).unwrap(),
             "index.html",
         )
         .unwrap(),
@@ -110,9 +148,7 @@ fn acceptance_creates_project_tree_writes_renames_recovers_and_verifies_disk() {
 
     // 2. Create nested folders: css, js, assets/images
     for folder in ["css", "js", "assets/images"] {
-        let kind = ExplorerDialogKind::CreateFolder {
-            parent: PathBuf::new(),
-        };
+        let kind = ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), true).unwrap();
         let segs = validate_explorer_input(&kind, folder).unwrap();
         execute_explorer_mutation_sync(muts, ws_id, kind, segs).expect(folder);
     }
@@ -121,9 +157,7 @@ fn acceptance_creates_project_tree_writes_renames_recovers_and_verifies_disk() {
     execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::from("css"),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::from("css"), false).unwrap(),
         vec!["style.css".into()],
     )
     .expect("create css/style.css");
@@ -131,9 +165,7 @@ fn acceptance_creates_project_tree_writes_renames_recovers_and_verifies_disk() {
     execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::from("js"),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::from("js"), false).unwrap(),
         vec!["main.js".into()],
     )
     .expect("create js/main.js");
@@ -168,9 +200,7 @@ fn acceptance_creates_project_tree_writes_renames_recovers_and_verifies_disk() {
     let dup = execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::new(),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), false).unwrap(),
         vec!["index.html".into()],
     );
     assert_eq!(dup, Err(ExplorerMutationError::AlreadyExists));
@@ -178,9 +208,7 @@ fn acceptance_creates_project_tree_writes_renames_recovers_and_verifies_disk() {
 
     assert!(
         validate_explorer_input(
-            &ExplorerDialogKind::CreateFolder {
-                parent: PathBuf::new()
-            },
+            &ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), true).unwrap(),
             "../escape"
         )
         .is_err()
@@ -587,9 +615,7 @@ fn acceptance_case_only_rename_preserves_tab_history_selection_and_protects_sibl
     execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::new(),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), false).unwrap(),
         vec!["nota.txt".into()],
     )
     .unwrap();
@@ -673,27 +699,22 @@ fn acceptance_case_only_rename_preserves_tab_history_selection_and_protects_sibl
     execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFolder {
-            parent: PathBuf::new(),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::new(), true).unwrap(),
         vec!["carpeta".into(), "sub".into()],
     )
     .unwrap();
     execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::from("carpeta"),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::from("carpeta"), false).unwrap(),
         vec!["doc.txt".into()],
     )
     .unwrap();
     execute_explorer_mutation_sync(
         muts,
         ws_id,
-        ExplorerDialogKind::CreateFile {
-            parent: PathBuf::from("carpeta/sub"),
-        },
+        ExplorerDialogKind::prepare_create(muts, ws_id, PathBuf::from("carpeta/sub"), false)
+            .unwrap(),
         vec!["otro.txt".into()],
     )
     .unwrap();

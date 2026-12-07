@@ -42,6 +42,7 @@ pub struct ExplorerDirectoryIdentity {
 pub enum ExplorerMutation {
     Create {
         parent: PathBuf,
+        parent_identity: ExplorerDirectoryIdentity,
         name: String,
         kind: ExplorerEntryKind,
     },
@@ -58,6 +59,8 @@ pub enum ExplorerChange {
     Created {
         path: PathBuf,
         kind: ExplorerEntryKind,
+        /// Identity captured from the new directory handle before it is released.
+        directory_identity: Option<ExplorerDirectoryIdentity>,
     },
     Renamed {
         from: PathBuf,
@@ -94,6 +97,14 @@ pub enum ExplorerMutationError {
 }
 
 pub trait ExplorerMutations: Send + Sync {
+    fn inspect_create_parent(
+        &self,
+        _workspace: WorkspaceId,
+        _path: &Path,
+    ) -> Result<ExplorerDirectoryIdentity, ExplorerMutationError> {
+        Err(ExplorerMutationError::UnsupportedEntry)
+    }
+
     fn inspect_explorer_target(
         &self,
         workspace: WorkspaceId,

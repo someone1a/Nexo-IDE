@@ -93,12 +93,20 @@ impl WorkspaceFiles {
             return Err(Error::Conflict);
         }
         match operation {
-            Operation::Create { parent, name, kind } => {
+            Operation::Create {
+                parent, name, kind, ..
+            } => {
                 validate_name(OsStr::new(&name))?;
-                create_entry(directory, OsStr::new(&name), kind)?;
+                let created = create_entry(directory, OsStr::new(&name), kind)?;
+                let directory_identity = if kind == Kind::Directory {
+                    directory_identity(&created).ok()
+                } else {
+                    None
+                };
                 Ok(ExplorerChange::Created {
                     path: parent.join(name),
                     kind,
+                    directory_identity,
                 })
             }
             Operation::Rename { target, name } => {
@@ -135,7 +143,7 @@ impl WorkspaceFiles {
     }
 }
 
-fn create_entry(parent: &Dir, name: &OsStr, kind: Kind) -> Result<(), Error> {
+fn create_entry(parent: &Dir, name: &OsStr, kind: Kind) -> Result<OwnedHandle, Error> {
     let mut units: Vec<u16> = name.encode_wide().collect();
     let length = (units.len() * size_of::<u16>()) as u16;
     let mut name = UNICODE_STRING {
@@ -178,8 +186,7 @@ fn create_entry(parent: &Dir, name: &OsStr, kind: Kind) -> Result<(), Error> {
         return Err(map_status(status));
     }
     // SAFETY: on success NtCreateFile returns a new owned file handle.
-    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-    Ok(())
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn split_entry(path: &Path) -> Result<(&Path, &OsStr), Error> {
@@ -362,7 +369,7 @@ fn stamp(file: &File) -> Result<(Kind, ExplorerEntryStamp), Error> {
     ))
 }
 
-fn directory_identity(directory: &Dir) -> Result<ExplorerDirectoryIdentity, Error> {
+fn directory_identity(directory: &impl AsRawHandle) -> Result<ExplorerDirectoryIdentity, Error> {
     let id: FILE_ID_INFO = query(directory, FileIdInfo)?;
     if id.FileId.Identifier == [0; 16] {
         return Err(Error::UnsupportedEntry);
@@ -475,9 +482,10 @@ mod tests {
         )
     }
 
-    fn create(parent: &str, name: &str) -> Operation {
+    fn create(parent: &str, name: &str, parent_identity: ExplorerDirectoryIdentity) -> Operation {
         Operation::Create {
             parent: parent.into(),
+            parent_identity,
             name: name.into(),
             kind: Kind::File,
         }
@@ -505,7 +513,7 @@ mod tests {
                 name: "changed.txt".into(),
             },
             Operation::Remove { target: source },
-            create("src", "new.txt"),
+            create("src", "new.txt", parent),
         ] {
             assert_eq!(
                 workspace.mutate_anchored_explorer_entry(operation, parent),
@@ -540,7 +548,7 @@ mod tests {
                 name: "changed.txt".into(),
             },
             Operation::Remove { target: source },
-            create("src", "new.txt"),
+            create("src", "new.txt", parent),
         ] {
             assert_eq!(
                 workspace.mutate_anchored_explorer_entry(operation, parent),
@@ -568,12 +576,12 @@ mod tests {
         let workspace = WorkspaceFiles::open(root).unwrap();
         let parent = workspace.inspect_explorer_parent(Path::new("")).unwrap();
         workspace
-            .mutate_anchored_explorer_entry(create("", "source.txt"), parent)
+            .mutate_anchored_explorer_entry(create("", "source.txt", parent), parent)
             .unwrap();
         fs::write(root.join("source.txt"), "source").unwrap();
         let (source, _) = target(&workspace, "source.txt");
         for operation in [
-            create("", "occupied.txt"),
+            create("", "occupied.txt", parent),
             Operation::Rename {
                 target: source,
                 name: "occupied.txt".into(),

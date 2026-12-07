@@ -6,6 +6,8 @@ La preparación de Rename y Remove conserva el path exacto, el tipo, el stamp de
 
 ## Coordinación con A-022-S01
 
-Rename y Remove transportan la identidad nativa del padre en `ExplorerTarget::parent_identity`. La UI conserva el valor observado al preparar el diálogo y lo devuelve intacto. Para Create el puente prepara la carpeta efectiva en el worker, incluida la raíz, y pasa su identidad a la mutación. Para creaciones anidadas cada paso prepara su padre efectivo y conserva la reconciliación de resultados parciales.
+Rename y Remove transportan la identidad nativa del padre en `ExplorerTarget::parent_identity`. Antes de abrir un diálogo de Create, el worker inspecciona el padre seleccionado, incluida la raíz. El diálogo conserva esa identidad hasta la confirmación y el puente la pasa intacta a la mutación.
+
+En una creación anidada, un directorio intermedio existente se reutiliza únicamente cuando la inspección anclada confirma que su padre coincide con la identidad esperada. Para un directorio nuevo, la identidad se obtiene del handle devuelto por la creación exclusiva. El siguiente paso revalida esa identidad. Si un directorio fue creado y no pudo obtenerse su identidad, el lote informa el resultado parcial y se detiene antes de crear descendientes.
 
 El puente usa la vía anclada para las tres operaciones. La UI puede rechazar una observación obsoleta en el worker antes de mutar. La autorización final pertenece a la operación con handles. Las comprobaciones de apertura y guardado mantienen su alcance anterior. La prueba del puente sustituye el padre tras preparar un objetivo y comprueba conflictos con un stamp de origen idéntico.

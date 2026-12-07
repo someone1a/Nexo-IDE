@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nexo_contracts::explorer::{
-    ExplorerChange, ExplorerEntryKind, ExplorerMutation, ExplorerMutationError,
-    ExplorerMutationResult, ExplorerMutations, ExplorerTarget,
+    ExplorerChange, ExplorerDirectoryIdentity, ExplorerEntryKind, ExplorerMutation,
+    ExplorerMutationError, ExplorerMutationResult, ExplorerMutations, ExplorerTarget,
 };
 use nexo_contracts::{Revision, WorkspaceId};
 
@@ -16,9 +16,11 @@ use crate::tabs::{TabId, TabManager};
 pub enum ExplorerDialogKind {
     CreateFile {
         parent: PathBuf,
+        parent_identity: ExplorerDirectoryIdentity,
     },
     CreateFolder {
         parent: PathBuf,
+        parent_identity: ExplorerDirectoryIdentity,
     },
     Rename {
         target: ExplorerTarget,
@@ -27,6 +29,28 @@ pub enum ExplorerDialogKind {
         target: ExplorerTarget,
         affected_tabs: usize,
     },
+}
+
+impl ExplorerDialogKind {
+    pub fn prepare_create(
+        mutations: &dyn ExplorerMutations,
+        workspace: WorkspaceId,
+        parent: PathBuf,
+        folder: bool,
+    ) -> Result<Self, ExplorerMutationError> {
+        let parent_identity = mutations.inspect_create_parent(workspace, &parent)?;
+        Ok(if folder {
+            Self::CreateFolder {
+                parent,
+                parent_identity,
+            }
+        } else {
+            Self::CreateFile {
+                parent,
+                parent_identity,
+            }
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -344,7 +368,10 @@ pub fn execute_explorer_mutation_batch(
     segments: Vec<String>,
 ) -> ExplorerBatchOutcome {
     match kind {
-        ExplorerDialogKind::CreateFile { parent } => {
+        ExplorerDialogKind::CreateFile {
+            parent,
+            parent_identity,
+        } => {
             let Some(name) = segments.into_iter().next() else {
                 return ExplorerBatchOutcome {
                     created: Vec::new(),
@@ -361,6 +388,7 @@ pub fn execute_explorer_mutation_batch(
                 workspace,
                 ExplorerMutation::Create {
                     parent,
+                    parent_identity,
                     name,
                     kind: ExplorerEntryKind::File,
                 },
@@ -372,7 +400,10 @@ pub fn execute_explorer_mutation_batch(
                 final_result: res,
             }
         }
-        ExplorerDialogKind::CreateFolder { mut parent } => {
+        ExplorerDialogKind::CreateFolder {
+            mut parent,
+            mut parent_identity,
+        } => {
             let mut created = Vec::new();
             let total = segments.len();
             for (idx, seg) in segments.into_iter().enumerate() {
@@ -386,6 +417,17 @@ pub fn execute_explorer_mutation_batch(
                     && let Ok(existing) = mutations.inspect_explorer_target(workspace, &candidate)
                     && existing.kind == ExplorerEntryKind::Directory
                 {
+                    if existing.parent_identity != parent_identity {
+                        return ExplorerBatchOutcome {
+                            created,
+                            failed_path: Some(candidate),
+                            final_result: Err(ExplorerMutationError::Conflict),
+                        };
+                    }
+                    parent_identity = ExplorerDirectoryIdentity {
+                        volume: existing.stamp.volume,
+                        file_id: existing.stamp.file_id,
+                    };
                     parent = candidate;
                     continue;
                 }
@@ -393,13 +435,30 @@ pub fn execute_explorer_mutation_batch(
                     workspace,
                     ExplorerMutation::Create {
                         parent: parent.clone(),
+                        parent_identity,
                         name: seg,
                         kind: ExplorerEntryKind::Directory,
                     },
                 ) {
                     Ok(res) => {
                         parent = candidate;
+                        let next_identity = match &res.change {
+                            ExplorerChange::Created {
+                                directory_identity, ..
+                            } => *directory_identity,
+                            _ => None,
+                        };
                         created.push(res);
+                        if !is_last {
+                            let Some(identity) = next_identity else {
+                                return ExplorerBatchOutcome {
+                                    created,
+                                    failed_path: Some(parent),
+                                    final_result: Err(ExplorerMutationError::UnsupportedEntry),
+                                };
+                            };
+                            parent_identity = identity;
+                        }
                     }
                     Err(err) => {
                         return ExplorerBatchOutcome {
@@ -541,13 +600,17 @@ mod tests {
             }
             self.calls.lock().unwrap().push(operation.clone());
             let change = match operation {
-                ExplorerMutation::Create { parent, name, kind } => ExplorerChange::Created {
+                ExplorerMutation::Create {
+                    parent, name, kind, ..
+                } => ExplorerChange::Created {
                     path: if parent.as_os_str().is_empty() {
                         PathBuf::from(name)
                     } else {
                         parent.join(name)
                     },
                     kind,
+                    directory_identity: (kind == ExplorerEntryKind::Directory)
+                        .then(dummy_parent_identity),
                 },
                 ExplorerMutation::Rename { target, name } => {
                     let parent = target.path.parent().unwrap_or(std::path::Path::new(""));
@@ -576,6 +639,7 @@ mod tests {
     fn validates_unicode_nested_folders_and_rejects_reserved_names() {
         let create_file = ExplorerDialogKind::CreateFile {
             parent: PathBuf::new(),
+            parent_identity: dummy_parent_identity(),
         };
         assert_eq!(
             validate_explorer_input(&create_file, "índice-🚀.html").unwrap(),
@@ -588,6 +652,7 @@ mod tests {
 
         let create_dir = ExplorerDialogKind::CreateFolder {
             parent: PathBuf::from("src"),
+            parent_identity: dummy_parent_identity(),
         };
         assert_eq!(
             validate_explorer_input(&create_dir, "assets/images").unwrap(),
@@ -651,7 +716,10 @@ mod tests {
                 operation: ExplorerMutation,
             ) -> Result<ExplorerMutationResult, ExplorerMutationError> {
                 self.calls.lock().unwrap().push(operation.clone());
-                if let ExplorerMutation::Create { parent, name, kind } = operation {
+                if let ExplorerMutation::Create {
+                    parent, name, kind, ..
+                } = operation
+                {
                     if name == "fail_me" {
                         return Err(ExplorerMutationError::AlreadyExists);
                     }
@@ -662,7 +730,11 @@ mod tests {
                     };
                     return Ok(ExplorerMutationResult {
                         workspace,
-                        change: ExplorerChange::Created { path, kind },
+                        change: ExplorerChange::Created {
+                            path,
+                            kind,
+                            directory_identity: Some(dummy_parent_identity()),
+                        },
                     });
                 }
                 Err(ExplorerMutationError::UnsupportedEntry)
@@ -678,6 +750,7 @@ mod tests {
             ws,
             ExplorerDialogKind::CreateFolder {
                 parent: PathBuf::new(),
+                parent_identity: dummy_parent_identity(),
             },
             vec!["assets".into(), "fail_me".into()],
         );

@@ -187,6 +187,17 @@ fn verify_exact_effective_path(
 }
 
 impl ExplorerMutations for DesktopWorkspace {
+    fn inspect_create_parent(
+        &self,
+        workspace: WorkspaceId,
+        path: &Path,
+    ) -> Result<nexo_contracts::explorer::ExplorerDirectoryIdentity, ExplorerMutationError> {
+        if workspace != self.id {
+            return Err(ExplorerMutationError::WrongWorkspace);
+        }
+        self.files.inspect_explorer_parent(path)
+    }
+
     fn inspect_explorer_target(
         &self,
         workspace: WorkspaceId,
@@ -221,9 +232,9 @@ impl ExplorerMutations for DesktopWorkspace {
             return Err(ExplorerMutationError::WrongWorkspace);
         }
         let parent_identity = match &operation {
-            ExplorerMutation::Create { parent, .. } => {
-                self.files.inspect_explorer_parent(parent)?
-            }
+            ExplorerMutation::Create {
+                parent_identity, ..
+            } => *parent_identity,
             ExplorerMutation::Rename { target, .. } | ExplorerMutation::Remove { target } => {
                 target.parent_identity
             }
@@ -251,6 +262,9 @@ mod tests {
         let id = backend.workspace_id();
         let create = |parent: &str, name: &str, kind| ExplorerMutation::Create {
             parent: parent.into(),
+            parent_identity: backend
+                .inspect_create_parent(id, Path::new(parent))
+                .unwrap(),
             name: name.into(),
             kind,
         };
@@ -406,10 +420,12 @@ mod tests {
         let backend = DesktopWorkspace::open(root.path(), root.path().join("state.json")).unwrap();
         let id = backend.workspace_id();
         let create = |parent: &Path, name: &str| {
+            let parent_identity = backend.inspect_create_parent(id, parent)?;
             backend.mutate_explorer(
                 id,
                 ExplorerMutation::Create {
                     parent: parent.to_owned(),
+                    parent_identity,
                     name: name.into(),
                     kind: Kind::File,
                 },
