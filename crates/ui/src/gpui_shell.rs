@@ -15,6 +15,7 @@ use gpui::{
     actions, deferred, div, prelude::*, px, size, svg,
 };
 use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryKind};
+use nexo_contracts::formatter::FormatterService;
 use nexo_contracts::{Revision, WorkspaceId};
 
 use crate::assets::{NexoAssets, icon_for_filename};
@@ -183,6 +184,7 @@ pub type StatePersistCallback =
 /// Production and demo launch configuration for `NexoShellView` and `run_shell_with_config`.
 #[derive(Clone)]
 pub struct ShellLaunchConfig {
+    pub formatter: Option<Arc<dyn FormatterService>>,
     pub initial_backend: Option<Arc<dyn WorkspaceBackend>>,
     pub initial_state: RestoredWorkspaceState,
     pub empty_workspace_notice: Option<String>,
@@ -202,6 +204,7 @@ impl ShellLaunchConfig {
     /// Clean production startup without demo files.
     pub fn production(options: ShellOptions) -> Self {
         Self {
+            formatter: None,
             initial_backend: None,
             initial_state: RestoredWorkspaceState::default(),
             empty_workspace_notice: None,
@@ -215,6 +218,7 @@ impl ShellLaunchConfig {
     /// Demo startup backed by `InMemoryWorkspaceBackend::demo_workspace()`.
     pub fn demo(options: ShellOptions) -> Self {
         Self {
+            formatter: None,
             initial_backend: Some(InMemoryWorkspaceBackend::demo_workspace()),
             initial_state: RestoredWorkspaceState::default(),
             empty_workspace_notice: None,
@@ -989,6 +993,7 @@ pub struct NexoShellView {
     exit_coord: ExitCoordinator,
     open_workspace_cb: Option<WorkspaceOpenCallback>,
     persist_state_cb: Option<StatePersistCallback>,
+    formatter: Option<Arc<dyn FormatterService>>,
     empty_workspace_notice: Option<String>,
     welcome_open_error: Option<String>,
     pending_welcome_file: Option<PathBuf>,
@@ -1014,6 +1019,10 @@ impl Drop for NexoShellView {
 }
 
 impl NexoShellView {
+    pub fn formatter(&self) -> Option<&dyn FormatterService> {
+        self.formatter.as_deref()
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_with_config(ShellLaunchConfig::demo(ShellOptions::default()), window, cx)
     }
@@ -1082,6 +1091,7 @@ impl NexoShellView {
             exit_coord: ExitCoordinator::new(),
             open_workspace_cb: config.open_workspace,
             persist_state_cb: config.on_persist_state,
+            formatter: config.formatter,
             empty_workspace_notice: empty_notice.clone(),
             welcome_open_error: None,
             pending_welcome_file: None,

@@ -3339,6 +3339,7 @@ version = "0.1.0"
 dependencies = [
  "nexo-contracts",
  "nexo-editor-core",
+ "nexo-formatter",
  "nexo-settings",
  "nexo-ui",
  "nexo-workspace",

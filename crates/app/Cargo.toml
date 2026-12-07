@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
-desktop = ["dep:nexo-ui", "dep:sha2"]
+desktop = ["dep:nexo-formatter", "dep:nexo-ui", "dep:sha2"]
 
 [dependencies]
 nexo-contracts = { path = "../contracts" }
@@ -14,6 +14,7 @@ nexo-settings = { path = "../settings" }
 nexo-workspace = { path = "../workspace" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+nexo-formatter = { path = "../formatter", optional = true }
 nexo-ui = { path = "../ui", optional = true }
 sha2 = { version = "0.10", optional = true }
 

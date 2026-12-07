@@ -570,6 +570,12 @@ pub fn production_config(
     use std::sync::Arc;
 
     let mut config = ShellLaunchConfig::production(options);
+    config.formatter = Some(Arc::new(
+        nexo_formatter::approval::LocalFormatterService::new(
+            state_dir.join("formatter-runtime"),
+            state_dir.join("formatter-approvals"),
+        ),
+    ));
     let open = Arc::new(move |root: &Path| load_workspace(root, &state_dir));
     if let Some(root) = initial_root {
         match open(root) {
@@ -653,6 +659,9 @@ mod launch_tests {
         std::fs::write(root.path().join("real.txt"), "disco").unwrap();
         let config = production_config(None, config_dir.path().into(), ShellOptions::default());
         assert!(config.initial_backend.is_none());
+        assert!(config.formatter.is_some());
+        assert!(!config_dir.path().join("formatter-runtime").exists());
+        assert!(!config_dir.path().join("formatter-approvals").exists());
         let open = config.open_workspace.unwrap();
         let first = open(root.path()).unwrap();
         let initial_id = first.backend.workspace_id();
