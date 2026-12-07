@@ -56,7 +56,7 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [A-060](A-060.md) | Antigravity | TODO | [C-053](C-053.md) | 6 |
 | [A-060-S01](A-060-S01.md) | Antigravity | REVIEW | [C-014](C-014.md) | 2 |
 | [A-060-S02](A-060-S02.md) | Antigravity | REVIEW | [C-014](C-014.md) | 2 |
-| [C-060-S01](C-060-S01.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [C-060-S01](C-060-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [C-061](C-061.md) | Codex | TODO | [C-060](C-060.md), [A-060](A-060.md) | 6 |
 | [C-062](C-062.md) | Codex | TODO | [C-061](C-061.md) | 6 |
 
