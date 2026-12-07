@@ -1,6 +1,7 @@
 //! Shared domain types and service boundaries for the editor and native UI.
 
 pub mod explorer;
+pub mod formatter;
 
 use std::path::PathBuf;
 use std::sync::Arc;

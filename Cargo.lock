@@ -3367,6 +3367,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexo-formatter"
+version = "0.1.0"
+dependencies = [
+ "nexo-contracts",
+ "nexo-editor-core",
+ "tempfile",
+]
+
+[[package]]
 name = "nexo-settings"
 version = "0.1.0"
 dependencies = [
