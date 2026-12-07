@@ -36,7 +36,7 @@ El estado se actualiza al integrar o registrar un bloqueo. Una ficha solo está 
 | [C-023](C-023.md) | Codex | TODO | [A-022](A-022.md) | 2 |
 | [C-024](C-024.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [A-024](A-024.md) | Antigravity | TODO | [C-024](C-024.md), [A-020](A-020.md) | 2 |
-| [C-025](C-025.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [C-025](C-025.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [A-025](A-025.md) | Antigravity | TODO | [C-025](C-025.md), [A-010-S01](A-010-S01.md) | 2 |
 | [A-026](A-026.md) | Antigravity | TODO | [A-020](A-020.md) | 2 |
 | [A-027](A-027.md) | Antigravity | TODO | [A-026](A-026.md) | 2 |
