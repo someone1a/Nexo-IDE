@@ -3,6 +3,7 @@
 pub mod explorer;
 pub mod formatter;
 pub mod recent;
+pub mod terminal;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,6 +123,8 @@ mod tests {
         assert_worker_safe::<dyn DocumentService>();
         assert_worker_safe::<dyn WorkspaceService>();
         assert_worker_safe::<dyn CommandService>();
+        assert_worker_safe::<dyn terminal::TerminalService>();
+        assert_worker_safe::<terminal::TerminalEvent>();
         assert_worker_safe::<Document>();
         assert_worker_safe::<Command>();
         assert_worker_safe::<Event>();
