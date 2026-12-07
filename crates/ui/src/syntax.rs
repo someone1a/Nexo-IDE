@@ -412,28 +412,36 @@ impl SyntaxSession {
             return None;
         }
 
-        let worker = self.worker.as_ref()?;
-        match worker.try_submit(Request::Viewport {
-            version: current_version,
+        let mut version = self.active_version?;
+        let request = |version| Request::Viewport {
+            version,
             bytes: visible_bytes.clone(),
-        }) {
+        };
+        let mut submission = self.worker.as_ref()?.try_submit(request(version));
+        // At most one recreation per frame. A fresh worker can accept the
+        // viewport before its initial parse finishes.
+        if matches!(submission, Err(TrySendError::Disconnected(_)))
+            && version.generation == base_version.generation
+        {
+            self.respawn_if_needed(model);
+            version = self.active_version?;
+            submission = self.worker.as_ref()?.try_submit(request(version));
+        }
+        match submission {
             Ok(ticket) => {
                 self.viewport_seq = self.viewport_seq.saturating_add(1);
                 self.last_requested = Some((current_rev, visible_bytes.clone()));
                 self.pending_viewport_retry = false;
                 self.last_sync_ticket = None;
                 Some(SyntaxDispatch::Viewport(DispatchedViewport {
-                    version: current_version,
+                    version,
                     viewport_seq: self.viewport_seq,
                     bytes: visible_bytes,
                     ticket,
                 }))
             }
             Err(TrySendError::Full(_)) => self.defer_viewport(),
-            Err(TrySendError::Disconnected(_)) => {
-                self.respawn_if_needed(model);
-                None
-            }
+            Err(TrySendError::Disconnected(_)) => None,
         }
     }
 
@@ -530,9 +538,12 @@ impl SyntaxSession {
             self.active_version = Some(version);
             self.worker = Some(worker);
             self.ready_ticket = Some(ready);
+            self.last_sync_ticket = None;
             self.synced_revision = rev;
             self.needs_snapshot_resync = false;
             self.pending_viewport_retry = true;
+            self.retry_notified = false;
+            self.cached = None;
         }
     }
 
@@ -943,6 +954,68 @@ mod tests {
         assert!(SyntaxTarget::from_path(1, 2, Some(Path::new("notes.txt"))).is_none());
         assert!(session.activate(None, &mut model));
         assert!(!session.is_active());
+    }
+
+    #[test]
+    fn disconnected_worker_dispatches_current_viewport_in_the_same_frame() {
+        let oversized = EditorModel::from_text(&" ".repeat(16 * 1024 * 1024 + 1));
+        let timeout = Duration::from_secs(5);
+        for needs_snapshot in [false, true] {
+            let mut model = EditorModel::from_text("// current\n");
+            let mut session = SyntaxSession::default();
+            let target = SyntaxTarget::from_path(42, 1, Some(Path::new("test.rs"))).unwrap();
+            assert!(session.activate(Some(target), &mut model));
+            let old = session.current_version().unwrap();
+            let (worker, ready) = oversized
+                .spawn_syntax_worker(target.syntax, old, WORKER_QUEUE_CAPACITY)
+                .unwrap();
+            assert!(matches!(
+                ready.recv_timeout(timeout),
+                Ok(Err(SyntaxError::Limit))
+            ));
+            let range = 0..model.len_bytes();
+            let request = || Request::Viewport {
+                version: old,
+                bytes: range.clone(),
+            };
+            // The initialization error can arrive just before the worker exits.
+            if let Ok(ticket) = worker.try_submit(request()) {
+                assert!(matches!(
+                    ticket.recv_timeout(timeout),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ));
+            }
+            assert!(matches!(
+                worker.try_submit(request()),
+                Err(TrySendError::Disconnected(_))
+            ));
+            session.worker = Some(worker);
+            session.ready_ticket = None;
+            session.needs_snapshot_resync = needs_snapshot;
+
+            let Some(SyntaxDispatch::Viewport(viewport)) =
+                session.sync_and_request_viewport(&mut model, range.clone())
+            else {
+                panic!("expected viewport from recreated worker");
+            };
+            assert_ne!(viewport.version.generation, old.generation);
+            assert_eq!(session.current_version(), Some(viewport.version));
+            assert!(!session.finish_viewport(&mut model, old, 0, range.clone(), None));
+            let result = viewport.ticket.recv_timeout(timeout).unwrap();
+            assert!(session.finish_viewport(
+                &mut model,
+                viewport.version,
+                viewport.viewport_seq,
+                viewport.bytes,
+                Some(result),
+            ));
+            assert!(
+                session
+                    .captures_for_line(0, &range)
+                    .iter()
+                    .any(|span| span.category == "comment")
+            );
+        }
     }
 
     #[test]
