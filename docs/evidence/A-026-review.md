@@ -13,3 +13,9 @@ El 9 de diciembre de 2026 el usuario confirmó que la sesión propietaria y sus 
 ## Dictamen independiente
 
 El usuario comunicó BLOCKED el 9 de diciembre de 2026 por tres defectos que Antigravity asumió corregir. El mensaje de dictamen no identificó el hash ni enumeró sus tres defectos. Para cerrar el gate hace falta cotejar la nueva entrega con el dictamen y obtener aprobación independiente sobre el delta corregido. Conserva los criterios de aprobación de A-020 y la comprobación física del IME.
+
+## Solicitud de revisión independiente del delta corregido
+
+El usuario reportó 79 pruebas aprobadas, formato y Clippy para la entrega corregida. Revisar exclusivamente el sobrepaso en cadenas literales, el descarte previo al escaneo léxico, el orden de delimitadores en comentarios de líneas vacías y las regresiones de plantillas modernas de Angular. Emitir dictamen sobre los cinco archivos Rust congelados y citar la huella de su manifiesto de hashes. Huella SHA-256 3195F661AFBD2663E64691CEDD217124E19B92B71C4737DFEAFC4DD410A536E3. Se reutilizan las pruebas ya reportadas.
+
+La coordinación con Antigravity para retirar el token de la evidencia e invalidar la reserva expuesta está en curso. La revisión puede limitarse al código congelado. La integración queda condicionada al dictamen independiente, a la entrega sin el token y a los gates previos de A-020 e IME.
