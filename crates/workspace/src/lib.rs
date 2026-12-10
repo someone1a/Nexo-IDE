@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod explorer;
 
+pub mod search;
+
 #[cfg(windows)]
 pub use explorer::is_explorer_recovery_name;
 
@@ -247,6 +249,10 @@ fn check_relative(path: &Path) -> Result<(), ServiceError> {
 }
 
 fn read_text(dir: &Dir, name: &OsStr) -> Result<String, ServiceError> {
+    read_text_with_limit(dir, name, MAX_TEXT_BYTES)
+}
+
+fn read_text_with_limit(dir: &Dir, name: &OsStr, limit: u64) -> Result<String, ServiceError> {
     let metadata = dir.symlink_metadata(name).map_err(io_error)?;
     if metadata.is_symlink() {
         return Err(ServiceError::OutsideWorkspace);
@@ -254,7 +260,7 @@ fn read_text(dir: &Dir, name: &OsStr) -> Result<String, ServiceError> {
     if !metadata.is_file() {
         return Err(ServiceError::UnsupportedContent);
     }
-    if metadata.len() > MAX_TEXT_BYTES {
+    if metadata.len() > limit {
         return Err(ServiceError::ResourceLimit);
     }
     let mut bytes = Vec::new();
@@ -263,10 +269,10 @@ fn read_text(dir: &Dir, name: &OsStr) -> Result<String, ServiceError> {
         return Err(ServiceError::UnsupportedContent);
     }
     opened
-        .take(MAX_TEXT_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(ServiceError::ResourceLimit);
     }
     if bytes.contains(&0) {
@@ -408,6 +414,17 @@ mod tests {
         assert!(status.success());
         let workspace = WorkspaceFiles::open(root.path()).unwrap();
         let result = workspace.read(Path::new("escape/file"));
+        let query = search::SearchQuery::compile("private", false, true, &[]).unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let summary = query
+            .global(
+                &workspace,
+                &std::sync::atomic::AtomicBool::new(false),
+                &sender,
+            )
+            .unwrap();
+        assert_eq!(summary.hits, 0);
+        assert!(receiver.try_recv().is_err());
         fs::remove_dir(&escaped).unwrap();
         assert!(result.is_err());
         assert_eq!(
