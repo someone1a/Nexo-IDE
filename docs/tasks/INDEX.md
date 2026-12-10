@@ -26,7 +26,7 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [C-020-S01](C-020-S01.md) | Codex | DONE | [C-020](C-020.md) | 2 |
 | [A-020](A-020.md) | Antigravity | REVIEW | [C-020](C-020.md) | 2 |
 | [A-020-S01](A-020-S01.md) | Antigravity | TODO | [A-020](A-020.md) | 2 |
-| [C-021](C-021.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [C-021](C-021.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [A-021](A-021.md) | Antigravity | TODO | [C-021](C-021.md) | 2 |
 | [C-022](C-022.md) | Codex | READY | [C-014](C-014.md) | 2 |
 | [C-022-S01](C-022-S01.md) | Codex | DONE | [C-014](C-014.md) | 2 |
