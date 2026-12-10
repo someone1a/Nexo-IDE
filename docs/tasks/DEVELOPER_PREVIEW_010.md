@@ -71,3 +71,9 @@ Evaluar un almacén bajo LOCALAPPDATA/Nexo IDE/Recovery, autorizado de forma sep
 Codex valida el diseño de backend, confinamiento y contrato de eliminación y restauración. Antigravity implementa confirmación, protección de documentos, presentación de resultados y la interacción de restauración que corresponda tras acordar opciones y reservar rutas. El mecanismo actual permanece disponible para las recuperaciones existentes y se mantiene hasta que la alternativa sea segura y probada. Este criterio no reabre la entrega congelada de A-022-S01 ni convierte su corrección en un rediseño de backend.
 
 Referencias oficiales: https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-deleteitem y https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags
+
+## Integración, validación y autorización
+
+- **Integración funcional en main.** A-026 conserva C-020 como dependencia y requiere aprobación independiente del delta y verificación de Submit. Este criterio sustituye la exigencia anterior de A-020 DONE en la ficha congelada de A-026.
+- **Validación de rendimiento y producción.** Ejecutar y registrar en un candidato trazable que incluya A-020 y A-026 la medición de edición y scroll correlacionada con presentación real para los pares de 1, 5 y 10 MiB. Registrar muestra, pérdidas y percentiles. Ejecutar también la prueba física de IME con subrayado durante la composición, confirmación, cancelación y deshacer. Reutilizar los casos funcionales aprobados. La integración de código y las compilaciones locales pueden ocurrir antes.
+- **Autorización de distribución.** Los resultados de rendimiento e IME son gates obligatorios, junto con los requisitos de validación y empaquetado existentes. Registrar el commit y los hashes del candidato distribuible y obtener autorización expresa del usuario para entregarlo.

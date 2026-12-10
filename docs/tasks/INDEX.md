@@ -91,3 +91,7 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 - [Nexo Extension Bridge](NEXO_EXTENSION_BRIDGE.md) — alcance estratégico de las fases 5 y 6 y su evolución posterior.
 
 - [Mejoras futuras del sistema de coordinación](../evidence/COORDINATION_INCIDENT_001.md#mejoras-futuras-del-protocolo) — seguimiento del incidente 001 posterior al MVP.
+
+## Gates de edición web
+
+La integración funcional de A-026 en main requiere C-020 DONE, aprobación independiente del delta y verificación del manifiesto de Submit. Este criterio sustituye el requisito previo de A-020 DONE para integrar A-026. La validación de producción de A-020 conserva su estado y sus pruebas pendientes. La distribución sigue los gates de [Developer Preview](DEVELOPER_PREVIEW_010.md#integración-validación-y-autorización).

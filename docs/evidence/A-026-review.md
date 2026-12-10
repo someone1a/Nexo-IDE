@@ -23,3 +23,9 @@ La coordinación con Antigravity para retirar el token de la evidencia e invalid
 ## Invalidación de la credencial expuesta
 
 Antigravity retiró el token del archivo de evidencia y congeló de nuevo la entrega con la misma huella de código. Tras vencer la reserva abreviada, el usuario confirmó el cese de Antigravity y sus procesos. Codex cotejó los siete archivos con Submit y ejecutó Recover. Se verificó que el token anterior fue reemplazado y los siete archivos quedaron preservados. La reserva sigue a nombre de Antigravity en edición para un nuevo Submit con la credencial vigente.
+
+## Aprobación independiente y decisión de integración
+
+El usuario comunicó APPROVED de Copilot tras inspección directa del delta corregido y cotejo de los siete hashes de Submit. Cubre sobrepaso en literales, descarte antes del escaneo léxico, orden de delimitadores en comentarios de líneas vacías y regresiones para plantillas Angular modernas. Codex cotejó los siete archivos con el manifiesto y corroboró la huella de código ya registrada. Se conserva la evidencia previa de 79 pruebas, formato y Clippy.
+
+La aprobación y el cotejo permiten integrar funcionalmente la entrega tras recuperar y congelar la reserva sin cambiar sus archivos. La latencia instrumental y el IME físico siguen pendientes. Ambos quedan como validaciones obligatorias de Developer Preview y la distribución requiere autorización explícita.
