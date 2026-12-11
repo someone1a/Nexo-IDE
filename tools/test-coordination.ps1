@@ -25,7 +25,7 @@ function Set-FixtureTask([string]$Id, [string]$Owner, [string]$Status, [string]$
 New-Item -ItemType Directory -Path $fixture | Out-Null
 Push-Location -LiteralPath $fixture
 try {
-    New-Item -ItemType Directory -Path tools,docs/tasks | Out-Null
+    New-Item -ItemType Directory -Path tools,docs/tasks,docs/evidence | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'coordination.ps1') -Destination tools
     $coord = Join-Path $fixture 'tools/coordination.ps1'
     git init -q -b main
@@ -39,6 +39,8 @@ try {
     Set-FixtureTask C-002 Codex READY 'Cargo.toml, core.txt'
     Set-FixtureTask A-001 Antigravity READY 'Cargo.toml, ui.txt'
     Set-FixtureTask C-003 Codex READY 'later.txt' 'C-001'
+    Set-FixtureTask C-004 Codex READY 'ui.txt'
+    'fixture' | Set-Content docs/evidence/fixture.md
     git add .
     git commit -qm 'fixture'
 
@@ -107,23 +109,83 @@ try {
     $statePath = Join-Path $fixture '.nexo/reservations.json'
     $state = Get-Content -Raw $statePath | ConvertFrom-Json -AsHashtable -DateKind String
     $state.leases['A-001'].expires = [DateTimeOffset]::UtcNow.AddMinutes(-1).ToString('o')
+    [void]$state.leases['A-001'].Remove('reviewDue')
     $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $statePath
+    $frozen = & $coord List | Where-Object Task -eq 'A-001'
+    if ($frozen.Expired -or -not $frozen.CredentialExpired -or -not $frozen.ReviewDue) {
+        throw 'La migración debe preservar la entrega y exponer su seguimiento.'
+    }
+    Expect-Failure { & $coord Reserve -Agent Codex -Task C-004 -Paths ui.txt } 'Conflicto'
+    Expect-Failure { & $coord Resume -Agent Antigravity -Task A-001 -Token $a.Token } 'vencida'
     Expect-Failure { & $coord Renew -Agent Antigravity -Task A-001 -Token $a.Token } 'vencida'
     Expect-Failure { & $coord Recover -Agent Codex -Task A-001 -Message 'fixture' } 'confirmación'
     $recovered = & $coord Recover -Agent Codex -Task A-001 -ConfirmedStopped -Message 'fixture'
     if ($recovered.Token -eq $a.Token -or (Get-Content ui.txt) -ne 'ui') { throw 'La recuperación debe preservar archivos y rotar el token.' }
     Expect-Failure { & $coord Release -Agent Antigravity -Task A-001 -Token $a.Token } 'propietario y token'
-    & $coord Submit -Agent Antigravity -Task A-001 -Token $recovered.Token
+    if ((& $coord List | Where-Object Task -eq 'A-001').Phase -ne 'submitted') {
+        throw 'Rotar una credencial no debe reabrir la entrega intacta.'
+    }
+    Expect-Failure { & $coord Extend -Agent Antigravity -Task A-001 -Token $recovered.Token -Paths Cargo.toml } 'congelada'
+    $rotated = & $coord Recover -Agent Codex -Task A-001 -RotateCredential -ConfirmedStopped -Message 'fixture exposed'
+    if ($rotated.Token -eq $recovered.Token) { throw 'La rotación explícita debe invalidar la credencial.' }
+    $state = Get-Content -Raw $statePath | ConvertFrom-Json -AsHashtable -DateKind String
+    $state.leases['A-001'].expires = [DateTimeOffset]::UtcNow.AddMinutes(-1).ToString('o')
+    $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $statePath
     $uiCommit = & $coord Commit -Agent Codex -Task A-001 -Message 'ui [A-001]'
     $paths = @(git diff-tree --no-commit-id --name-only -r $uiCommit)
     if (($paths -join ',') -ne 'docs/tasks/A-001.md,ui.txt') { throw "Rutas inesperadas: $paths" }
-    & $coord Release -Agent Antigravity -Task A-001 -Token $recovered.Token
+    Expect-Failure { & $coord Release -Agent Antigravity -Task A-001 -Token $rotated.Token } 'vencida'
+    $closed = & $coord Recover -Agent Codex -Task A-001 -ConfirmedStopped -Message 'fixture committed and clean'
+    if (-not $closed.Released) { throw 'La recuperación del commit limpio debe liberar la reserva.' }
     $admin = & $coord Reserve -Agent Codex -Task ADMIN -Paths docs/tasks/C-001.md
     $state = Get-Content -Raw $statePath | ConvertFrom-Json -AsHashtable -DateKind String
     $state.leases['ADMIN'].expires = [DateTimeOffset]::UtcNow.AddMinutes(-1).ToString('o')
     $state | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $statePath
     $released = & $coord Recover -Agent Codex -Task ADMIN -ConfirmedStopped -Message 'fixture clean'
     if (-not $admin.Token -or -not $released.Released -or @(& $coord List).Count) { throw 'La reserva vencida y limpia debe liberarse.' }
+    $admin = & $coord Reserve -Agent Codex -Task ADMIN -Paths @('docs/tasks/C-001.md','docs/evidence/fixture.md')
+    'race' | Add-Content docs/tasks/C-001.md
+    $admin.Token | Set-Content docs/evidence/fixture.md
+    Expect-Failure { & $coord Submit -Agent Codex -Task ADMIN -Token $admin.Token } 'Retira la credencial'
+    'fixture' | Set-Content docs/evidence/fixture.md
+    & $coord Submit -Agent Codex -Task ADMIN -Token $admin.Token
+    $race = @()
+    foreach ($action in 'Commit','Resume') {
+        $command = @'
+try {
+    if ($env:NEXO_TEST_ACTION -eq 'Commit') {
+        & $env:NEXO_TEST_COORD Commit -Agent Codex -Task ADMIN -Message 'race [ADMIN]' | Out-Null
+    } else {
+        & $env:NEXO_TEST_COORD Resume -Agent Codex -Task ADMIN -Token $env:NEXO_TEST_FIXTURE_TOKEN
+    }
+    @{ Passed=$true } | ConvertTo-Json -Compress
+} catch {
+    @{ Passed=$false } | ConvertTo-Json -Compress
+}
+'@
+        $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.Environment['NEXO_TEST_COORD'] = $coord
+        $start.Environment['NEXO_TEST_ACTION'] = $action
+        $start.Environment['NEXO_TEST_FIXTURE_TOKEN'] = $admin.Token
+        foreach ($argument in @('-NoProfile','-NonInteractive','-EncodedCommand',
+            [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)))) {
+            $start.ArgumentList.Add($argument)
+        }
+        $race += [Diagnostics.Process]::Start($start)
+    }
+    $workers += $race
+    $outcomes = @(foreach ($worker in $race) {
+        if (-not $worker.WaitForExit(30000)) { throw 'La carrera Commit/Resume no terminó.' }
+        $worker.StandardOutput.ReadToEnd() | ConvertFrom-Json
+    })
+    if (@($outcomes | Where-Object Passed).Count -ne 1) { throw 'Commit y Resume deben excluirse.' }
+    if ((& $coord List).Phase -eq 'editing') {
+        & $coord Submit -Agent Codex -Task ADMIN -Token $admin.Token
+        & $coord Commit -Agent Codex -Task ADMIN -Message 'race [ADMIN]' | Out-Null
+    }
+    & $coord Release -Agent Codex -Task ADMIN -Token $admin.Token
     if ((git status --porcelain) -ne ' M user.txt') { throw 'Se modificó la edición externa o quedaron cambios adicionales.' }
     'OK: carrera, alcance, dependencias, permisos, congelación, commits acotados y recuperación.'
 } finally {

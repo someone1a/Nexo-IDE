@@ -38,7 +38,7 @@ Solo Codex modifica Git. En el trabajo concurrente se utiliza el comando acotado
 
 ## Vencimiento y recuperación
 
-`List` muestra propietario, fase, rutas y vencimiento en UTC. Renueva antes de vencer. Al vencer, detén cualquier escritura y proceso que use esas rutas. El vencimiento inicia la revisión y conserva la exclusividad. No retires el archivo de bloqueo ni borres el registro.
+`List` muestra propietario, fase, rutas y vencimiento en UTC. Renueva antes de vencer. Al vencer, detén cualquier escritura y proceso que use esas rutas. El vencimiento de editing conserva la exclusividad. Durante submitted, ReviewDue indica cuándo revisar el estado y CredentialExpired indica si el propietario puede reabrir con su credencial. La fecha de seguimiento no vence ni libera la entrega congelada. Commit conserva la comprobación del manifiesto bajo bloqueo. No retires el archivo de bloqueo ni borres el registro.
 
 Codex confirma con el propietario o el usuario que la sesión anterior y sus procesos de escritura se detuvieron. Luego inspecciona el diff y los archivos nuevos de las rutas a recuperar.
 
@@ -46,7 +46,7 @@ Codex confirma con el propietario o el usuario que la sesión anterior y sus pro
 & $coord Recover -Agent Codex -Task A-001 -ConfirmedStopped -Message 'Sesión anterior detenida y cambios inspeccionados'
 ```
 
-Con rutas limpias se libera la reserva. Con cambios pendientes, el script conserva los archivos y las rutas, devuelve un token nuevo para el mismo propietario y abre la edición. Coordina la entrega privada del token y documenta el motivo y las rutas en la evidencia de la tarea. Si no se puede confirmar el cese, la reserva permanece y el otro agente puede editar rutas disjuntas.
+Con rutas limpias se libera la reserva. Con cambios pendientes en edición o con un manifiesto alterado, el script conserva los archivos y las rutas, devuelve un token nuevo para el mismo propietario y abre la edición. Si una entrega submitted coincide con el manifiesto, Recover rota la credencial y conserva submitted. Resume requiere credencial vigente y concede un nuevo plazo de edición. Coordina la entrega privada del token y documenta el motivo y las rutas en la evidencia de la tarea. Si no se puede confirmar el cese, la reserva permanece y el otro agente puede editar rutas disjuntas.
 
 El registro local ignorado por Git está en `.nexo/reservations.json`. Las operaciones se serializan con un descriptor exclusivo sobre `.nexo/coordination.lock` y guardan el estado por sustitución atómica. Si un proceso muere, el sistema operativo cierra el descriptor. Ante un fallo entre staging y commit, Codex inspecciona el índice y verifica la reserva con ambas sesiones pausadas antes de reparar exclusivamente el staging afectado. Si el registro se pierde o es ilegible, se suspenden nuevas reservas hasta reconciliar sesiones y archivos. Los tokens coordinan sesiones cooperativas en el mismo usuario del sistema.
 
@@ -55,3 +55,5 @@ El registro local ignorado por Git está en `.nexo/reservations.json`. Las opera
 `./tools/test-coordination.ps1` usa un repositorio desechable y dos procesos PowerShell. Comprueba que solo un agente adquiera una ruta en disputa, que se respeten dependencias y permisos, que una entrega modificada se rechace, que el commit deje intactas rutas externas y que se recuperen reservas vencidas con y sin cambios.
 
 Durante la migración se comprobó que los dos worktrees heredados estaban limpios, incluidos archivos ignorados y sin seguimiento, y que sus ramas eran ancestros de `main`. Se retiraron con `git worktree remove` sin forzar. Las referencias de ambas ramas y los commits de C-001 se conservaron.
+
+Para invalidar una credencial expuesta antes de su vencimiento, Codex puede usar Recover con RotateCredential, ConfirmedStopped y un motivo. La rotación explícita conserva fase y exclusividad. Mantén la credencial en una variable privada de la sesión. List no devuelve credenciales. Submit y Commit rechazan una credencial activa en archivos Markdown de evidencia sin mostrar su valor.

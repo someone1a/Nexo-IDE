@@ -12,7 +12,8 @@ param(
     [ValidateRange(1,480)]
     [int]$Minutes = 60,
     [string]$Message,
-    [switch]$ConfirmedStopped
+    [switch]$ConfirmedStopped,
+    [switch]$RotateCredential
 )
 
 $ErrorActionPreference = 'Stop'
@@ -196,6 +197,16 @@ function Assert-SafeGit {
     if (Invoke-RepoGit @('diff','--cached','--name-only','-z','--')) { throw 'El índice contiene cambios. Codex debe inspeccionarlos antes de continuar.' }
 }
 
+function Assert-EvidenceHasNoCredential([string[]]$Reserved) {
+    $credentials = @($state.leases.Values | ForEach-Object { $_.token } | Where-Object { $_ })
+    foreach ($path in $Reserved | Where-Object { $_ -match '^docs/evidence/.*\.md$' }) {
+        $absolute = Join-Path $root $path
+        if ([IO.File]::Exists($absolute) -and
+            (Select-String -LiteralPath $absolute -Pattern $credentials -SimpleMatch -Quiet)) {
+            throw "Retira la credencial de coordinación de la evidencia: $path"
+        }
+    }
+}
 function Get-DeliverySnapshot([string[]]$Reserved) {
     $paths = @(Normalize-Paths $Reserved)
     foreach ($path in (Get-DirtyPaths | Where-Object { $_ -in $paths })) {
@@ -241,11 +252,15 @@ try {
         foreach ($id in $state.leases.Keys | Sort-Object) {
             $lease = $state.leases[$id]
             [pscustomobject]@{ Task=$id; Owner=$lease.owner; Phase=$lease.phase; Expires=$lease.expires;
-                Expired=(Test-Expired $lease); Paths=$lease.paths; Base=$lease.base; Commit=$lease.commit }
+                Expired=($lease.phase -ne 'submitted' -and (Test-Expired $lease))
+                CredentialExpired=(Test-Expired $lease)
+                ReviewDue=if ($lease.phase -eq 'submitted') { $lease.reviewDue ?? $lease.expires }
+                Paths=$lease.paths; Base=$lease.base; Commit=$lease.commit }
         }
         return
     }
     Assert-Identity
+    if ($RotateCredential -and $Action -ne 'Recover') { throw 'RotateCredential solo se admite con Recover.' }
     Assert-SafeGit
     switch ($Action) {
         'Reserve' {
@@ -280,6 +295,7 @@ try {
         }
         'Renew' {
             $lease = Get-MyLease
+            if ($lease.phase -ne 'editing') { throw 'Solo se renueva una reserva en edición.' }
             Set-Expiration $lease
             Save-State
         }
@@ -289,9 +305,11 @@ try {
             if ($Task -ne 'ADMIN' -and (Get-Field (Get-Content -Raw -LiteralPath (Join-Path $root (Get-TaskFile $Task))) 'Status') -notin 'REVIEW','BLOCKED') {
                 throw 'Registra REVIEW o BLOCKED en la ficha antes de entregar.'
             }
+            Assert-EvidenceHasNoCredential $lease.paths
             $lease.snapshot = @(Get-DeliverySnapshot $lease.paths)
             if (-not $lease.snapshot.Count) { throw 'La reserva no tiene cambios para entregar.' }
             $lease.phase = 'submitted'
+            $lease.reviewDue = [DateTimeOffset]::UtcNow.AddDays(2).ToString('o')
             Save-State
         }
         'Resume' {
@@ -301,6 +319,8 @@ try {
                 throw 'Ya existe un commit para esta entrega. Codex debe registrarlo con Commit.'
             }
             $lease.phase = 'editing'
+            [void]$lease.Remove('reviewDue')
+            Set-Expiration $lease
             Save-State
         }
         'Commit' {
@@ -310,7 +330,6 @@ try {
             $marker = "Nexo-Reservation: $($lease.id)"
             $commit = (Invoke-RepoGit @('log','-1','--format=%H','--fixed-strings',"--grep=$marker",'HEAD')).Trim()
             if (-not $commit) {
-                if (Test-Expired $lease) { throw 'Recupera la reserva vencida antes de integrar.' }
                 if ([string]::IsNullOrWhiteSpace($Message) -or $Message -match '[\r\n]' -or -not $Message.Contains("[$Task]")) {
                     throw "Indica un mensaje de una línea que incluya [$Task]."
                 }
@@ -320,6 +339,7 @@ try {
                 if ((@(Get-DeliverySnapshot $reserved) -join "`n") -cne (@($lease.snapshot) -join "`n")) {
                     throw 'La entrega cambió después de Submit. Inspección y recuperación requeridas.'
                 }
+                Assert-EvidenceHasNoCredential $reserved
                 try {
                     [void](Invoke-RepoGit (@('add','--') + $changed))
                     [void](Invoke-RepoGit (@('commit','--only','-m',$Message,'-m',$marker,'--') + $changed))
@@ -331,6 +351,7 @@ try {
             }
             $lease.commit = $commit
             $lease.phase = 'committed'
+            [void]$lease.Remove('reviewDue')
             Save-State
             $commit
         }
@@ -344,10 +365,19 @@ try {
         'Recover' {
             Assert-Integrator
             $lease = Get-ExistingLease
-            if (-not (Test-Expired $lease) -or -not $ConfirmedStopped -or [string]::IsNullOrWhiteSpace($Message)) {
-                throw 'Se requiere vencimiento, confirmación de cese y motivo documentado.'
+            if ((-not (Test-Expired $lease) -and -not $RotateCredential) -or -not $ConfirmedStopped -or [string]::IsNullOrWhiteSpace($Message)) {
+                throw 'Se requiere vencimiento o rotación explícita, confirmación de cese y motivo documentado.'
             }
             $dirty = @(Get-DirtyPaths | Where-Object { $_ -in $lease.paths })
+            if ($RotateCredential -or ($lease.phase -eq 'submitted' -and @($lease.snapshot).Count -gt 0 -and
+                ((@(Get-DeliverySnapshot $lease.paths) -join "`n") -ceq (@($lease.snapshot) -join "`n")))) {
+                $lease.token = [guid]::NewGuid().ToString('N')
+                $lease.recovery = @{ time=[DateTimeOffset]::UtcNow.ToString('o'); reason=$Message; paths=$dirty }
+                Set-Expiration $lease
+                Save-State
+                [pscustomobject]@{ Task=$Task; Owner=$lease.owner; Token=$lease.token; Preserved=$dirty; Expires=$lease.expires }
+                return
+            }
             if (-not $dirty.Count) {
                 [void]$state.leases.Remove($Task)
                 [void]$state.grants.Remove($Task)
@@ -360,6 +390,7 @@ try {
                     $lease.commit = $null
                 }
                 $lease.phase = 'editing'
+                [void]$lease.Remove('reviewDue')
                 $lease.recovery = @{ time=[DateTimeOffset]::UtcNow.ToString('o'); reason=$Message; paths=$dirty }
                 Set-Expiration $lease
                 Save-State
