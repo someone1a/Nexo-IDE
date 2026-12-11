@@ -18,3 +18,15 @@ Dependencias candidatas. lsp-types 0.97.0 para DTO y mensajes tipados. Tokio 1.5
 Pruebas del servidor simulado. Framing fragmentado, mensajes excesivos, salida inesperada y muerte del servidor, cancelación tardía, reapertura, posiciones Unicode y CRLF, cambios fuera de orden y liberación del proceso. Validar luego rust-analyzer y un workspace Angular con TypeScript, plantilla externa y diagnóstico navegable desde el editor.
 
 [Especificación LSP 3.17](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/) · [lsp-types 0.97.0](https://docs.rs/lsp-types/0.97.0/lsp_types/)
+
+## Primera tanda web
+
+| Lenguajes | Adaptador candidato y aceptación inicial |
+| --- | --- |
+| TypeScript y JavaScript | typescript-language-server con TypeScript del proyecto. Comprobar diagnósticos, completion y definición entre archivos. |
+| HTML y CSS | Servidores HTML y CSS de vscode-langservers-extracted. Comprobar completion y diagnósticos en archivos independientes. |
+| Angular | @angular/language-server compatible con el proyecto. Comprobar app.ts con templateUrl hacia app.html, diagnóstico en plantilla, completion de bindings y navegación al componente. |
+
+Usar un servidor por familia y workspace, con ejecutables y argumentos configurados. Resolver plantillas Angular en el contexto de su proyecto y evitar diagnósticos duplicados entre HTML y Angular. Empezar por el servidor simulado y pasar después a los servidores reales. C-023 sigue siendo la dependencia de implementación de C-032.
+
+[Servidor TypeScript y JavaScript](https://github.com/typescript-language-server/typescript-language-server) · [Servidores HTML y CSS](https://github.com/hrsh7th/vscode-langservers-extracted) · [Angular Language Service](https://github.com/angular/vscode-ng-language-service)
