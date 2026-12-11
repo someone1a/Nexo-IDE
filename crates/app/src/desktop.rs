@@ -602,13 +602,15 @@ pub fn production_config(
             state_dir.join("formatter-approvals"),
         ),
     ));
+    let recent = Arc::new(DesktopRecentWorkspaces::new(state_dir.clone()));
+    config.recent_workspaces = Some(recent.clone());
+    config.on_workspace_accepted = Some(recent_workspace_recorder(recent.clone()));
     if let Some(root) = initial_root {
         match load_workspace(root, &state_dir) {
             Ok((canonical_root, initial)) => {
                 config.initial_backend = Some(initial.backend);
                 config.initial_state = initial.restored;
                 config.on_persist_state = initial.on_persist_state;
-                let recent = DesktopRecentWorkspaces::new(state_dir.clone());
                 if let Err(error) = recent.record_accepted(&canonical_root) {
                     eprintln!("No se pudo registrar el workspace reciente: {error}");
                 }
@@ -622,6 +624,35 @@ pub fn production_config(
     config
 }
 
+fn recent_workspace_recorder(
+    service: std::sync::Arc<DesktopRecentWorkspaces>,
+) -> nexo_ui::gpui_shell::WorkspaceAcceptedCallback {
+    use std::sync::{Arc, OnceLock, mpsc};
+
+    let sender = OnceLock::new();
+    Arc::new(move |root| {
+        let sender = sender.get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<PathBuf>(32);
+            let service = Arc::clone(&service);
+            std::thread::Builder::new()
+                .name("nexo-recent-workspaces".into())
+                .spawn(move || {
+                    for root in receiver {
+                        if let Err(error) = service.record_accepted(&root) {
+                            eprintln!("No se pudo registrar el workspace reciente: {error}");
+                        }
+                    }
+                })
+                .map(|_| sender)
+        });
+        if !sender
+            .as_ref()
+            .is_ok_and(|sender| sender.try_send(root).is_ok())
+        {
+            eprintln!("El registro de workspaces recientes no pudo aceptar la solicitud.");
+        }
+    })
+}
 fn load_workspace(
     root: &Path,
     state_dir: &Path,
@@ -647,6 +678,7 @@ fn load_workspace(
     let restored = workspace.restore();
     let writer = Arc::clone(&workspace);
     let loaded = LoadedWorkspaceLaunch {
+        canonical_root: root.clone(),
         backend: workspace,
         restored: RestoredWorkspaceState {
             preferences: ShellPreferences {
@@ -684,6 +716,34 @@ mod launch_tests {
         ShellOptions, ShellPersistedState, ShellPreferences, ShellSessionSnapshot,
     };
 
+    #[test]
+    fn recent_recorder_records_only_accepted_candidates_in_order() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let config = production_config(None, state.path().into(), ShellOptions::default());
+        let recent = config.recent_workspaces.unwrap();
+        let open = config.open_workspace.unwrap();
+        let accepted = config.on_workspace_accepted.unwrap();
+        let first = open(first.path()).unwrap().canonical_root;
+        let second = open(second.path()).unwrap().canonical_root;
+        assert!(recent.list().unwrap().is_empty());
+        accepted(first.clone());
+        accepted(second.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let entries = recent.list().unwrap();
+            if entries.len() == 2 {
+                assert_eq!(entries, [second, first]);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recents were not persisted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     #[test]
     fn production_launch_is_empty_and_reopening_restores_real_files_with_new_identity() {
         let root = tempfile::tempdir().unwrap();

@@ -16,6 +16,7 @@ use gpui::{
 };
 use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryKind};
 use nexo_contracts::formatter::FormatterService;
+use nexo_contracts::recent::RecentWorkspaceService;
 use nexo_contracts::{Revision, WorkspaceId};
 
 use crate::assets::{NexoAssets, icon_for_filename};
@@ -170,6 +171,7 @@ pub struct RestoredWorkspaceState {
 /// Opened workspace bundle returned by `WorkspaceOpenCallback`.
 #[derive(Clone)]
 pub struct LoadedWorkspaceLaunch {
+    pub canonical_root: PathBuf,
     pub backend: Arc<dyn WorkspaceBackend>,
     pub restored: RestoredWorkspaceState,
     pub on_persist_state: Option<StatePersistCallback>,
@@ -181,10 +183,14 @@ pub type WorkspaceOpenCallback =
 pub type StatePersistCallback =
     Arc<dyn Fn(ShellPersistedState) -> Result<(), String> + Send + Sync>;
 
+pub type WorkspaceAcceptedCallback = Arc<dyn Fn(PathBuf) + Send + Sync>;
+
 /// Production and demo launch configuration for `NexoShellView` and `run_shell_with_config`.
 #[derive(Clone)]
 pub struct ShellLaunchConfig {
     pub formatter: Option<Arc<dyn FormatterService>>,
+    pub recent_workspaces: Option<Arc<dyn RecentWorkspaceService>>,
+    pub on_workspace_accepted: Option<WorkspaceAcceptedCallback>,
     pub initial_backend: Option<Arc<dyn WorkspaceBackend>>,
     pub initial_state: RestoredWorkspaceState,
     pub empty_workspace_notice: Option<String>,
@@ -205,6 +211,8 @@ impl ShellLaunchConfig {
     pub fn production(options: ShellOptions) -> Self {
         Self {
             formatter: None,
+            recent_workspaces: None,
+            on_workspace_accepted: None,
             initial_backend: None,
             initial_state: RestoredWorkspaceState::default(),
             empty_workspace_notice: None,
@@ -219,6 +227,8 @@ impl ShellLaunchConfig {
     pub fn demo(options: ShellOptions) -> Self {
         Self {
             formatter: None,
+            recent_workspaces: None,
+            on_workspace_accepted: None,
             initial_backend: Some(InMemoryWorkspaceBackend::demo_workspace()),
             initial_state: RestoredWorkspaceState::default(),
             empty_workspace_notice: None,
@@ -994,6 +1004,8 @@ pub struct NexoShellView {
     open_workspace_cb: Option<WorkspaceOpenCallback>,
     persist_state_cb: Option<StatePersistCallback>,
     formatter: Option<Arc<dyn FormatterService>>,
+    recent_workspaces: Option<Arc<dyn RecentWorkspaceService>>,
+    on_workspace_accepted: Option<WorkspaceAcceptedCallback>,
     empty_workspace_notice: Option<String>,
     welcome_open_error: Option<String>,
     pending_welcome_file: Option<PathBuf>,
@@ -1019,6 +1031,10 @@ impl Drop for NexoShellView {
 }
 
 impl NexoShellView {
+    pub fn recent_workspaces(&self) -> Option<&dyn RecentWorkspaceService> {
+        self.recent_workspaces.as_deref()
+    }
+
     pub fn formatter(&self) -> Option<&dyn FormatterService> {
         self.formatter.as_deref()
     }
@@ -1092,6 +1108,8 @@ impl NexoShellView {
             open_workspace_cb: config.open_workspace,
             persist_state_cb: config.on_persist_state,
             formatter: config.formatter,
+            recent_workspaces: config.recent_workspaces,
+            on_workspace_accepted: config.on_workspace_accepted,
             empty_workspace_notice: empty_notice.clone(),
             welcome_open_error: None,
             pending_welcome_file: None,
@@ -2332,6 +2350,9 @@ impl NexoShellView {
         self.status_notice = Some(format!("Workspace activo: {ws_name} (id={})", ws_id.0));
 
         self.apply_restored_state(&loaded.restored, true, cx);
+        if let Some(on_accepted) = &self.on_workspace_accepted {
+            on_accepted(loaded.canonical_root);
+        }
         if let Some(rel) = self.pending_welcome_file.take() {
             self.open_workspace_file(rel, false, true, cx);
         }
