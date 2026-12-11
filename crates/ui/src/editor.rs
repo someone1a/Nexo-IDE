@@ -10,6 +10,11 @@ use nexo_editor_core::syntax::{Syntax, Version};
 use nexo_editor_core::{DocumentBuffer, EditHistory, Position, Selection};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::web_editing::{
+    WebEditLanguage, WebEditResult, compute_backspace_pair_edit, compute_char_edit,
+    compute_enter_edit, compute_toggle_comment,
+};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelChange {
     Edit {
@@ -416,6 +421,121 @@ impl EditorModel {
         self.insert_text(&nl)
     }
 
+    pub fn insert_typed_char_smart(
+        &mut self,
+        text: &str,
+        lang: WebEditLanguage,
+    ) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.marked_range.is_some() {
+            return self.insert_text(text);
+        }
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && let Some(res) = compute_char_edit(&self.snapshot, self.anchor, self.head, ch, lang)
+        {
+            return self.apply_web_edit_result(res);
+        }
+        self.insert_text(text)
+    }
+
+    pub fn insert_newline_smart(&mut self, lang: WebEditLanguage) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.marked_range.is_some() {
+            return self.insert_newline();
+        }
+        let nl = self.line_ending.default_newline().to_owned();
+        if let Some(res) = compute_enter_edit(&self.snapshot, self.anchor, self.head, &nl, lang) {
+            return self.apply_web_edit_result(res);
+        }
+        self.insert_newline()
+    }
+
+    pub fn backspace_smart(&mut self) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.marked_range.is_some() {
+            return self.backspace();
+        }
+        if let Some(res) = compute_backspace_pair_edit(&self.snapshot, self.anchor, self.head) {
+            return self.apply_web_edit_result(res);
+        }
+        self.backspace()
+    }
+
+    pub fn toggle_comment(&mut self, lang: WebEditLanguage) -> Result<bool, ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.marked_range.is_some() {
+            return Ok(false);
+        }
+        if let Some(res) = compute_toggle_comment(&self.snapshot, self.anchor, self.head, lang) {
+            self.apply_web_edit_result(res)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn apply_web_edit_result(&mut self, result: WebEditResult) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if result.edits.is_empty() {
+            self.marked_range = None;
+            let next_anchor = self.snap_byte_to_boundary(result.next_anchor);
+            let next_head = self.snap_byte_to_boundary(result.next_head);
+            self.anchor = next_anchor;
+            self.head = next_head;
+            self.preferred_grapheme_col = None;
+            return Ok(());
+        }
+
+        let expected = self.history.revision();
+        if result.edits.len() == 1 {
+            let only = &result.edits[0];
+            let edit = Edit {
+                range: TextRange(only.range.clone()),
+                replacement: only.replacement.clone(),
+            };
+            let next_rev = self.history.apply_transaction(expected, &[edit])?;
+            self.marked_range = None;
+            self.sync_snapshot();
+            self.record_syntax_edit(
+                expected.0,
+                next_rev.0,
+                only.range.clone(),
+                &only.replacement,
+            );
+        } else {
+            let mut sorted = result.edits;
+            sorted.sort_by_key(|item| std::cmp::Reverse(item.range.start));
+            let history_edits: Vec<Edit> = sorted
+                .into_iter()
+                .map(|item| Edit {
+                    range: TextRange(item.range),
+                    replacement: item.replacement,
+                })
+                .collect();
+            let next_rev = self.history.apply_transaction(expected, &history_edits)?;
+            self.marked_range = None;
+            self.sync_snapshot();
+            self.record_syntax_snapshot(next_rev.0);
+        }
+
+        let next_anchor = self.snap_byte_to_boundary(result.next_anchor.min(self.snapshot.len()));
+        let next_head = self.snap_byte_to_boundary(result.next_head.min(self.snapshot.len()));
+        self.anchor = next_anchor;
+        self.head = next_head;
+        self.preferred_grapheme_col = None;
+        Ok(())
+    }
+
     pub fn insert_tab(&mut self) -> Result<(), ServiceError> {
         self.insert_text("    ")
     }
@@ -816,5 +936,144 @@ mod tests {
         // Selection and copying remain fully functional
         ed.select_all();
         assert_eq!(ed.selected_text(), Some("Copia previa 🚀\nlinea 2"));
+    }
+
+    #[test]
+    fn angular_template_interpolations_blocks_and_tags_undo_atomically() {
+        let mut ed = EditorModel::from_text("@if (show) ");
+        ed.set_cursor_byte(ed.text().len(), false);
+
+        // Auto-close { } on @if block and expand with Enter.
+        ed.insert_typed_char_smart("{", WebEditLanguage::Angular)
+            .unwrap();
+        assert_eq!(ed.text(), "@if (show) {}");
+        ed.insert_newline_smart(WebEditLanguage::Angular).unwrap();
+        assert_eq!(ed.text(), "@if (show) {\n    \n}");
+
+        // Type Angular component tag and interpolation {{ title }}.
+        ed.insert_typed_char_smart("<", WebEditLanguage::Angular)
+            .unwrap();
+        ed.insert_text("app-hero").unwrap();
+        ed.insert_typed_char_smart(">", WebEditLanguage::Angular)
+            .unwrap();
+        assert_eq!(ed.text(), "@if (show) {\n    <app-hero></app-hero>\n}");
+
+        ed.insert_typed_char_smart("{", WebEditLanguage::Angular)
+            .unwrap();
+        ed.insert_typed_char_smart("{", WebEditLanguage::Angular)
+            .unwrap();
+        ed.insert_text(" title ").unwrap();
+        assert_eq!(
+            ed.text(),
+            "@if (show) {\n    <app-hero>{{ title }}</app-hero>\n}"
+        );
+
+        // Ctrl+Z undoes the last edit step cleanly.
+        assert!(ed.undo().unwrap());
+        assert_eq!(ed.text(), "@if (show) {\n    <app-hero>{{}}</app-hero>\n}");
+    }
+
+    #[test]
+    fn angular_for_block_and_ctrl_slash_comment_preserve_selection_unicode_and_crlf() {
+        let initial =
+            "    @for (item of items; track item.id) {\r\n        <span>áé 🚀</span>\r\n    }";
+        let mut ed = EditorModel::from_text(initial);
+        let anchor = "    @for".len();
+        let head = initial.len();
+        ed.set_cursor_byte(anchor, false);
+        ed.set_cursor_byte(head, true);
+        let original_selected = ed.selected_text().unwrap().to_owned();
+
+        assert!(ed.toggle_comment(WebEditLanguage::Angular).unwrap());
+        assert_eq!(
+            ed.text(),
+            "    <!-- @for (item of items; track item.id) {\r\n        <span>áé 🚀</span>\r\n    } -->"
+        );
+        // Inner selected slice remains preserved across comment toggle.
+        assert_eq!(ed.selected_text(), Some(original_selected.as_str()));
+
+        // Toggle back restores exact text and CRLF line endings.
+        assert!(ed.toggle_comment(WebEditLanguage::Angular).unwrap());
+        assert_eq!(ed.text(), initial);
+        assert_eq!(ed.selected_text(), Some(original_selected.as_str()));
+
+        // Single Ctrl+Z reverts the uncomment back to commented state.
+        assert!(ed.undo().unwrap());
+        assert_eq!(
+            ed.text(),
+            "    <!-- @for (item of items; track item.id) {\r\n        <span>áé 🚀</span>\r\n    } -->"
+        );
+    }
+
+    #[test]
+    fn web_editing_guards_active_ime_composition_and_pairs_backspace() {
+        let mut ed = EditorModel::from_text("<div>");
+        ed.set_cursor_byte(5, false);
+        ed.replace_and_mark_text_utf16(None, "漢", None).unwrap();
+        assert!(ed.marked_range().is_some());
+
+        // During IME composition, smart char / newline / comment toggle do not auto-pair or mutate comments.
+        ed.insert_typed_char_smart("(", WebEditLanguage::Html)
+            .unwrap();
+        assert_eq!(ed.text(), "<div>漢(");
+
+        ed.replace_and_mark_text_utf16(None, "字", None).unwrap();
+        assert!(ed.marked_range().is_some());
+        assert!(!ed.toggle_comment(WebEditLanguage::Html).unwrap());
+        assert_eq!(ed.text(), "<div>漢(字");
+        assert!(ed.marked_range().is_some());
+
+        // Clear composition and verify empty pair backspace.
+        let mut pair_ed = EditorModel::from_text("");
+        pair_ed
+            .insert_typed_char_smart("(", WebEditLanguage::JavaScript)
+            .unwrap();
+        assert_eq!(pair_ed.text(), "()");
+        pair_ed.backspace_smart().unwrap();
+        assert_eq!(pair_ed.text(), "");
+    }
+
+    #[test]
+    fn literal_closing_in_string_empty_block_comments_and_modern_angular_app_html() {
+        // 1. Typing ')' inside a string literal inserts ')' instead of jumping over existing ')'.
+        let mut str_ed = EditorModel::from_text("const msg = \"á)\";");
+        str_ed.set_cursor_byte("const msg = \"á".len(), false);
+        str_ed
+            .insert_typed_char_smart(")", WebEditLanguage::TypeScript)
+            .unwrap();
+        assert_eq!(str_ed.text(), "const msg = \"á))\";");
+        assert!(str_ed.undo().unwrap());
+        assert_eq!(str_ed.text(), "const msg = \"á)\";");
+
+        // 2. Empty and whitespace-only block comments in HTML, modern Angular app.html, and CSS
+        //    keep valid delimiter order, CRLF, and single-transaction Ctrl+Z.
+        let app_html_lang =
+            WebEditLanguage::from_path(Some(std::path::Path::new("src/app/app.html")));
+        for (lang, initial, expected) in [
+            (WebEditLanguage::Html, "\r\n", "<!--  -->\r\n"),
+            (app_html_lang, "    \r\n", "    <!--  -->\r\n"),
+            (WebEditLanguage::Css, "  \r\n", "  /*  */\r\n"),
+        ] {
+            let mut comment_ed = EditorModel::from_text(initial);
+            let line_end = initial.find("\r\n").unwrap();
+            comment_ed.set_cursor_byte(line_end, false);
+            assert!(comment_ed.toggle_comment(lang).unwrap());
+            assert_eq!(comment_ed.text(), expected);
+            assert!(comment_ed.undo().unwrap());
+            assert_eq!(comment_ed.text(), initial);
+        }
+
+        // 3. Modern Angular template (app.html) full flow with @for, Unicode, CRLF, and IME guard.
+        let mut ang_ed = EditorModel::from_text("@for (u of users; track u.id) {}");
+        ang_ed.set_cursor_byte(ang_ed.len_bytes() - 1, false);
+        ang_ed.insert_newline_smart(app_html_lang).unwrap();
+        assert_eq!(ang_ed.text(), "@for (u of users; track u.id) {\n    \n}");
+        ang_ed.insert_typed_char_smart("<", app_html_lang).unwrap();
+        ang_ed.insert_text("app-badge").unwrap();
+        ang_ed.insert_typed_char_smart(">", app_html_lang).unwrap();
+        assert_eq!(
+            ang_ed.text(),
+            "@for (u of users; track u.id) {\n    <app-badge></app-badge>\n}"
+        );
     }
 }

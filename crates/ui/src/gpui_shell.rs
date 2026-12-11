@@ -1516,7 +1516,15 @@ impl NexoShellView {
         if let Some(id) = active_id
             && let Some(editor) = self.editors.get(&id)
         {
-            editor.update(cx, |ed, cx| ed.set_syntax_target(active_target, cx));
+            let doc_path = self.tabs.tab(id).and_then(|tab| {
+                tab.relative_path
+                    .clone()
+                    .or_else(|| Some(PathBuf::from(&tab.title)))
+            });
+            editor.update(cx, |ed, cx| {
+                ed.set_document_path(doc_path.as_deref());
+                ed.set_syntax_target(active_target, cx);
+            });
         }
     }
 
@@ -1654,12 +1662,19 @@ impl NexoShellView {
         if created {
             let focus_handle = cx.focus_handle().tab_index(3).tab_stop(true);
             let theme = self.theme.clone();
+            let doc_path = self.tabs.tab(tab_id).and_then(|tab| {
+                tab.relative_path
+                    .clone()
+                    .or_else(|| Some(PathBuf::from(&tab.title)))
+            });
             let editor = cx.new(|_| {
-                if read_only_recovery {
+                let mut view = if read_only_recovery {
                     EditorView::new_read_only(&text, theme, focus_handle)
                 } else {
                     EditorView::new(&text, theme, focus_handle)
-                }
+                };
+                view.set_document_path(doc_path.as_deref());
+                view
             });
             cx.observe(&editor, move |this, ed, cx| {
                 let dirty = ed.read(cx).model.is_dirty();

@@ -1,6 +1,7 @@
 //! Virtualized native GPUI multi-line editor view (`A-011`).
 
 use std::ops::Range;
+use std::path::Path;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -13,6 +14,7 @@ use gpui::{
 use crate::editor::EditorModel;
 use crate::syntax::{SyntaxDispatch, SyntaxSession, SyntaxTarget, resolve_line_color_runs};
 use crate::theme::Theme;
+use crate::web_editing::WebEditLanguage;
 
 actions!(
     nexo_editor,
@@ -47,6 +49,7 @@ actions!(
         Paste,
         Undo,
         Redo,
+        ToggleComment,
     ]
 );
 
@@ -84,6 +87,7 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, ctx),
         KeyBinding::new("ctrl-shift-z", Redo, ctx),
         KeyBinding::new("ctrl-y", Redo, ctx),
+        KeyBinding::new("ctrl-/", ToggleComment, ctx),
     ]);
 }
 
@@ -110,6 +114,7 @@ pub struct EditorView {
     last_snapshot: Option<LayoutSnapshot>,
     syntax: SyntaxSession,
     syntax_wait_epoch: u64,
+    web_lang: WebEditLanguage,
 }
 
 impl EditorView {
@@ -122,6 +127,7 @@ impl EditorView {
             last_snapshot: None,
             syntax: SyntaxSession::default(),
             syntax_wait_epoch: 0,
+            web_lang: WebEditLanguage::Plain,
         }
     }
 
@@ -134,7 +140,12 @@ impl EditorView {
             last_snapshot: None,
             syntax: SyntaxSession::default(),
             syntax_wait_epoch: 0,
+            web_lang: WebEditLanguage::Plain,
         }
+    }
+
+    pub fn set_document_path(&mut self, path: Option<&Path>) {
+        self.web_lang = WebEditLanguage::from_path(path);
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -227,7 +238,7 @@ impl EditorView {
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.model.is_read_only() && self.model.backspace().is_ok() {
+        if !self.model.is_read_only() && self.model.backspace_smart().is_ok() {
             self.after_edit(cx);
         }
     }
@@ -239,7 +250,13 @@ impl EditorView {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.model.is_read_only() && self.model.insert_newline().is_ok() {
+        if !self.model.is_read_only() && self.model.insert_newline_smart(self.web_lang).is_ok() {
+            self.after_edit(cx);
+        }
+    }
+
+    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.is_read_only() && self.model.toggle_comment(self.web_lang).unwrap_or(false) {
             self.after_edit(cx);
         }
     }
@@ -517,7 +534,15 @@ impl EntityInputHandler for EditorView {
         if self.model.is_read_only() {
             return;
         }
-        if self.model.replace_text_utf16(range_utf16, new_text).is_ok() {
+        let applied = if range_utf16.is_none()
+            && self.model.marked_range().is_none()
+            && new_text.chars().count() == 1
+        {
+            self.model.insert_typed_char_smart(new_text, self.web_lang)
+        } else {
+            self.model.replace_text_utf16(range_utf16, new_text)
+        };
+        if applied.is_ok() {
             log::info!(
                 target: "nexo_editor",
                 "edit rev={} dirty={} lines={} len={}",
@@ -908,6 +933,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::toggle_comment))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

@@ -23,3 +23,4 @@ pub mod syntax;
 pub mod tabs;
 pub mod text_input;
 pub mod theme;
+pub mod web_editing;
