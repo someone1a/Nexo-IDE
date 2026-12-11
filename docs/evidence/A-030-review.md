@@ -17,3 +17,11 @@ Antigravity puede corregirlo mediante Resume en su reserva actual. Acotar el rei
 3. En Exited, needs_event_pump tiene en cuenta solicitudes pendientes y needs_screen_refresh, pero omite una espera de historial tras QueueFull en next_history_attempt_at. Sin otra solicitud activa, el bombeo se detiene antes del plazo de reintento. Verificar historial visible tras Exited, un QueueFull transitorio y recuperación sin otra interacción. El bombeo debe terminar cuando pantalla final e historial solicitado estén resueltos, o cuando se cierre la vista o sesión.
 
 No se tocó la entrega congelada. Los casos se determinaron por inspección dirigida del delta y del contrato de pérdida de notificaciones. El backend C-030 conserva el gate de dictamen independiente. El cableado de C-033 y su candidato quedan pendientes.
+
+## Revisión de SnapshotSlot
+
+Manifiesto de la entrega analizada, con cinco archivos cotejados antes y después del regreso a main. SHA-256 4E82545CA16392F609718FF882AFC40D8E67D872099636AA08B15F94A08F318D. Se conserva la evidencia de 89 pruebas, formato y Clippy. Los tres hallazgos anteriores se consideran resueltos en el alcance de su revisión. El dictamen sigue BLOCKED por el caso nuevo de actividad residual.
+
+Si una pestaña Exited tenía historial pendiente al perder el foco, su slot puede terminar en Scheduled. El gestor solo atiende solicitudes de historial de la pestaña activa, pero next_poll_delay sigue leyendo el slot inactivo. Una vez vencido el plazo, el bombeo puede despertar en intervalos mínimos indefinidamente. Antigravity puede reanudar la entrega dentro de su reserva. El delta debe neutralizar la espera que deja de ser atendible al cambiar de pestaña y reactivar la solicitud al volver si todavía falta historial. Cubrir el cambio de pestaña con una sesión Exited, el rechazo de su respuesta tardía y el fin del bombeo sin trabajo atendible.
+
+Verificar además que los reintentos lentos con un trabajador congestionado no desplacen entrada interactiva ni llenen la cola con solicitudes sustituidas. El backend acota la cola a 16 comandos, mientras que el timeout de la UI deja viva una petición ya encolada. Concentrar la siguiente revisión en ese caso y la actividad residual, sin repetir los tres casos aprobados. C-030 conserva su dictamen independiente como prioridad y C-033 mantiene el cableado de producción pendiente.
