@@ -5,10 +5,13 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | ID | Propietario | Estado | Dependencias | Fase |
 | --- | --- | --- | --- | --- |
 | [C-001](C-001.md) | Codex | DONE | — | 0 |
+| [C-001-S01](C-001-S01.md) | Codex | READY | [C-001](C-001.md) | 0 |
 | [C-002](C-002.md) | Codex | DONE | [C-001](C-001.md) | 0 |
 | [A-001](A-001.md) | Antigravity | DONE | [C-001](C-001.md) | 0 |
-| [A-002](A-002.md) | Antigravity | DONE | [C-002](C-002.md), [A-001](A-001.md) | 0 |
-| [C-003](C-003.md) | Codex | DONE | [C-002](C-002.md), [A-002](A-002.md) | 0 |
+| [A-002](A-002.md) | Antigravity | DONE | [C-001-S01](C-001-S01.md) | Codex | READY | [C-001](C-001.md) | 0 |
+| [C-002](C-002.md), [A-001](A-001.md) | 0 |
+| [C-003](C-003.md) | Codex | DONE | [C-001-S01](C-001-S01.md) | Codex | READY | [C-001](C-001.md) | 0 |
+| [C-002](C-002.md), [A-002](A-002.md) | 0 |
 | [C-010](C-010.md) | Codex | DONE | [C-003](C-003.md) | 1 |
 | [A-010](A-010.md) | Antigravity | DONE | [C-003](C-003.md) | 1 |
 | [A-010-S01](A-010-S01.md) | Antigravity | DONE | [C-014](C-014.md) | 2 |
@@ -39,9 +42,9 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [C-024-S01](C-024-S01.md) | Codex | DONE | [C-024](C-024.md) | 2 |
 | [A-024](A-024.md) | Antigravity | READY | [C-024](C-024.md) | 2 |
 | [C-025](C-025.md) | Codex | DONE | [C-014](C-014.md) | 2 |
-| [C-025-S01](C-025-S01.md) | Codex | BLOCKED | [C-025](C-025.md) | 2 |
+| [C-025-S01](C-025-S01.md) | Codex | READY | [C-025](C-025.md) | 2 |
 | [A-025](A-025.md) | Antigravity | READY | [C-025](C-025.md), [A-010-S01](A-010-S01.md) | 2 |
-| [A-026](A-026.md) | Antigravity | REVIEW | [C-020](C-020.md) | 2 |
+| [A-026](A-026.md) | Antigravity | DONE | [C-020](C-020.md) | 2 |
 | [A-027-S01](A-027-S01.md) | Antigravity | READY | [C-020](C-020.md) | 2 |
 | [A-027](A-027.md) | Antigravity | TODO | [A-026](A-026.md), [A-027-S01](A-027-S01.md) | 2 |
 | [C-030](C-030.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |

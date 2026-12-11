@@ -29,3 +29,5 @@ Antigravity retiró el token del archivo de evidencia y congeló de nuevo la ent
 El usuario comunicó APPROVED de Copilot tras inspección directa del delta corregido y cotejo de los siete hashes de Submit. Cubre sobrepaso en literales, descarte antes del escaneo léxico, orden de delimitadores en comentarios de líneas vacías y regresiones para plantillas Angular modernas. Codex cotejó los siete archivos con el manifiesto y corroboró la huella de código ya registrada. Se conserva la evidencia previa de 79 pruebas, formato y Clippy.
 
 La aprobación y el cotejo permiten integrar funcionalmente la entrega tras recuperar y congelar la reserva sin cambiar sus archivos. La latencia instrumental y el IME físico siguen pendientes. Ambos quedan como validaciones obligatorias de Developer Preview y la distribución requiere autorización explícita.
+
+Antigravity liberó la reserva tras el commit funcional 8a5f33a. Se registra DONE con el APPROVED existente de Copilot y los siete hashes cotejados. Los gates de producción y distribución siguen pendientes.
