@@ -30,3 +30,5 @@ Pruebas del servidor simulado. Framing fragmentado, mensajes excesivos, salida i
 Usar un servidor por familia y workspace, con ejecutables y argumentos configurados. Resolver plantillas Angular en el contexto de su proyecto y evitar diagnósticos duplicados entre HTML y Angular. Empezar por el servidor simulado y pasar después a los servidores reales. C-023 sigue siendo la dependencia de implementación de C-032.
 
 [Servidor TypeScript y JavaScript](https://github.com/typescript-language-server/typescript-language-server) · [Servidores HTML y CSS](https://github.com/hrsh7th/vscode-langservers-extracted) · [Angular Language Service](https://github.com/angular/vscode-ng-language-service)
+
+Para Angular, validar navegación desde templateUrl hacia la plantilla externa y desde una expresión de plantilla a la definición de la propiedad en el componente. Validar también completion en interpolaciones y bindings, diagnósticos de tipos con rango exacto y hover de símbolos. El caso de prueba debe usar una plantilla externa en un proyecto real y distinguir los resultados de Angular de la asistencia HTML genérica.
