@@ -1,5 +1,7 @@
 //! Windows explorer mutations on handles confined to the workspace.
 
+pub mod index;
+
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::io::Write;
