@@ -29,3 +29,9 @@ Verificar además que los reintentos lentos con un trabajador congestionado no d
 ## Delta de congestión y pestañas sobre 4353032
 
 Codex revisó la entrega submitted. cargo test --locked -p nexo-ui --lib terminal:: pasó 13 casos. Aceptados suspensión, reactivación, cierre y despertar rápido. Pendiente únicamente recuperación con respuestas perdidas. En service.rs el canal compartido de ocho eventos admite descartes por try_send. Si se pierden ocho Snapshot acumulados, unacked_enqueued_snapshots nunca baja de ocho aunque el trabajador ya esté libre. El doble de congestión entrega respuestas antiguas y oculta este caso. Probar pérdida total seguida de disponibilidad sin respuesta antigua, con recuperación de pantalla e historial y entrada disponible bajo atasco. Coordinar renovación de credencial antes de Resume.
+
+## Recuperación del 14 de diciembre de 2026
+
+Walter confirmó el cese de la sesión anterior y Antigravity verificó la ausencia de procesos asociados. Codex ejecutó Recover con ConfirmedStopped por vencimiento de credencial y comprobó antes y después los cinco SHA-256 de Submit. Se preservaron crates/ui/src/lib.rs, crates/ui/src/terminal.rs, crates/ui/src/gpui_terminal.rs, docs/evidence/A-030.md y docs/tasks/A-030.md.
+
+Antigravity puede recuperar la credencial en %LOCALAPPDATA%\Nexo IDE\Coordination\A-030.token.dpapi con ConvertTo-SecureString bajo el mismo usuario de Windows. Mantenerla en variable privada sin imprimirla. Usar Resume antes de editar, corregir la pérdida de capturas y volver a Submit. Vigencia inicial hasta 2026-12-15 06:41 UTC. Comprobar List antes de reanudar.
