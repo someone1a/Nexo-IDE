@@ -1,4 +1,8 @@
-//! Transport primitives for one server generation. No filesystem or process access.
+//! Transport primitives for one server generation. Explicit Windows stdio experiments.
+#[cfg(windows)]
+mod job;
+#[cfg(windows)]
+pub mod stdio;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
