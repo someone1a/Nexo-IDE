@@ -188,6 +188,8 @@ pub type WorkspaceAcceptedCallback = Arc<dyn Fn(PathBuf) + Send + Sync>;
 /// Production and demo launch configuration for `NexoShellView` and `run_shell_with_config`.
 #[derive(Clone)]
 pub struct ShellLaunchConfig {
+    pub terminal: Option<Arc<dyn nexo_contracts::terminal::TerminalService>>,
+    pub terminal_root: Option<PathBuf>,
     pub formatter: Option<Arc<dyn FormatterService>>,
     pub recent_workspaces: Option<Arc<dyn RecentWorkspaceService>>,
     pub on_workspace_accepted: Option<WorkspaceAcceptedCallback>,
@@ -210,6 +212,8 @@ impl ShellLaunchConfig {
     /// Clean production startup without demo files.
     pub fn production(options: ShellOptions) -> Self {
         Self {
+            terminal: None,
+            terminal_root: None,
             formatter: None,
             recent_workspaces: None,
             on_workspace_accepted: None,
@@ -226,6 +230,8 @@ impl ShellLaunchConfig {
     /// Demo startup backed by `InMemoryWorkspaceBackend::demo_workspace()`.
     pub fn demo(options: ShellOptions) -> Self {
         Self {
+            terminal: None,
+            terminal_root: None,
             formatter: None,
             recent_workspaces: None,
             on_workspace_accepted: None,
@@ -1003,6 +1009,7 @@ pub struct NexoShellView {
     exit_coord: ExitCoordinator,
     open_workspace_cb: Option<WorkspaceOpenCallback>,
     persist_state_cb: Option<StatePersistCallback>,
+    terminal: Option<Entity<crate::gpui_terminal::TerminalPanelView>>,
     formatter: Option<Arc<dyn FormatterService>>,
     recent_workspaces: Option<Arc<dyn RecentWorkspaceService>>,
     on_workspace_accepted: Option<WorkspaceAcceptedCallback>,
@@ -1073,6 +1080,17 @@ impl NexoShellView {
         }
         let theme = Theme::builtin(state.theme_id);
         let handles = ZoneFocusHandles::new(cx);
+        let terminal = config.terminal.map(|service| {
+            cx.new(|cx| {
+                crate::gpui_terminal::TerminalPanelView::new(
+                    Some(service),
+                    config.terminal_root,
+                    state.theme_id,
+                    theme.clone(),
+                    cx.focus_handle(),
+                )
+            })
+        });
         let explorer_input =
             cx.new(|cx| NexoTextInput::new(theme.clone(), "Escribe el nombre…", cx));
         cx.observe(&explorer_input, |this: &mut Self, _, cx| {
@@ -1107,6 +1125,7 @@ impl NexoShellView {
             exit_coord: ExitCoordinator::new(),
             open_workspace_cb: config.open_workspace,
             persist_state_cb: config.on_persist_state,
+            terminal,
             formatter: config.formatter,
             recent_workspaces: config.recent_workspaces,
             on_workspace_accepted: config.on_workspace_accepted,
@@ -1194,6 +1213,11 @@ impl NexoShellView {
         self.state.theme_id = theme_id;
         self.theme = Theme::builtin(theme_id);
         let next_theme = self.theme.clone();
+        if let Some(panel) = &self.terminal {
+            panel.update(cx, |view, cx| {
+                view.set_theme(theme_id, next_theme.clone(), cx)
+            });
+        }
         self.explorer_input
             .update(cx, |inp, cx| inp.set_theme(next_theme.clone(), cx));
         for editor in self.editors.values() {
@@ -1567,6 +1591,13 @@ impl NexoShellView {
             && let Some(editor) = self.active_editor()
         {
             window.focus(&editor.read(cx).focus_handle);
+            return;
+        }
+        if self.state.focus_zone == FocusZone::BottomPanel
+            && self.state.active_bottom_tab == BottomTab::Terminal
+            && let Some(panel) = &self.terminal
+        {
+            window.focus(&panel.read(cx).focus_handle);
             return;
         }
         window.focus(self.handles.handle_for(self.state.focus_zone));
@@ -2330,6 +2361,13 @@ impl NexoShellView {
     }
 
     fn apply_loaded_workspace(&mut self, loaded: LoadedWorkspaceLaunch, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.terminal {
+            // A session keeps its original cwd. Never silently retarget or
+            // terminate a running shell when a different folder is accepted.
+            panel.update(cx, |view, cx| {
+                view.set_working_directory(Some(loaded.canonical_root.clone()), cx);
+            });
+        }
         self.workspace_epoch += 1;
         self.explorer_op_seq += 1;
         self.active_explorer_mutation = None;
@@ -2348,6 +2386,15 @@ impl NexoShellView {
         self.quick_open_files.clear();
         self.explorer = ExplorerState::new(ws_name.clone());
         self.status_notice = Some(format!("Workspace activo: {ws_name} (id={})", ws_id.0));
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).manager.session_count() > 0)
+        {
+            self.status_notice = Some(format!(
+                "Workspace activo: {ws_name}. Las terminales abiertas conservan su directorio."
+            ));
+        }
 
         self.apply_restored_state(&loaded.restored, true, cx);
         if let Some(on_accepted) = &self.on_workspace_accepted {
@@ -4449,7 +4496,7 @@ impl NexoShellView {
         let body = match active_tab {
             BottomTab::Problems => "0 errores, 0 advertencias.",
             BottomTab::Output => "Salida de servicios del workspace (A-010 listo).",
-            BottomTab::Terminal => "Terminal PTY integrada pendiente de C-030 / A-030.",
+            BottomTab::Terminal => "Terminal no habilitada en esta compilación.",
             BottomTab::DebugConsole => "Consola de depuración DAP pendiente de C-051 / A-051.",
         };
 
@@ -4544,12 +4591,22 @@ impl NexoShellView {
                 ),
         )
         .child(
-            div()
-                .flex_1()
-                .p(px(12.))
-                .text_size(px(12.))
-                .text_color(t.fg_secondary.to_gpui())
-                .child(body),
+            if active_tab == BottomTab::Terminal
+                && let Some(panel) = &self.terminal
+            {
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(panel.clone())
+            } else {
+                div()
+                    .flex_1()
+                    .p(px(12.))
+                    .text_size(px(12.))
+                    .text_color(t.fg_secondary.to_gpui())
+                    .child(body)
+            },
         )
         .into_any_element()
     }

@@ -596,6 +596,10 @@ pub fn production_config(
     use std::sync::Arc;
 
     let mut config = ShellLaunchConfig::production(options);
+    #[cfg(feature = "terminal-candidate")]
+    {
+        config.terminal = Some(Arc::new(nexo_terminal::DesktopTerminal::new()));
+    }
     config.formatter = Some(Arc::new(
         nexo_formatter::approval::LocalFormatterService::new(
             state_dir.join("formatter-runtime"),
@@ -608,6 +612,7 @@ pub fn production_config(
     if let Some(root) = initial_root {
         match load_workspace(root, &state_dir) {
             Ok((canonical_root, initial)) => {
+                config.terminal_root = Some(canonical_root.clone());
                 config.initial_backend = Some(initial.backend);
                 config.initial_state = initial.restored;
                 config.on_persist_state = initial.on_persist_state;
@@ -715,6 +720,115 @@ mod launch_tests {
     use nexo_ui::gpui_shell::{
         ShellOptions, ShellPersistedState, ShellPreferences, ShellSessionSnapshot,
     };
+
+    #[cfg(feature = "terminal-candidate")]
+    #[test]
+    #[ignore = "requires Windows PowerShell, npm.cmd and ng.cmd on PATH"]
+    fn candidate_terminal_tools_and_interrupt() {
+        use nexo_contracts::terminal::{
+            TerminalKey, TerminalModifiers, TerminalShell, TerminalState,
+        };
+        use nexo_ui::terminal::TerminalManager;
+        use std::time::{Duration, Instant};
+
+        fn run(manager: &mut TerminalManager, cmd: &str, expected: &str) {
+            manager.send_text(cmd).unwrap();
+            manager
+                .send_key(TerminalKey::Enter, TerminalModifiers::default())
+                .unwrap();
+            wait_for(manager, expected);
+        }
+
+        fn wait_for(manager: &mut TerminalManager, expected: &str) {
+            let until = Instant::now() + Duration::from_secs(18);
+            loop {
+                manager.poll_and_refresh();
+                if manager.active_visible_rows().0.iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                        .contains(expected)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "missing {expected}: {:?}",
+                    manager.active_session_state()
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        // Optional timing windows for an external sampler of the controller
+        // test process. This is not a measurement of the GPUI window.
+        fn sample(manager: &mut TerminalManager, phase: &str) {
+            if std::env::var_os("NEXO_TEST_SAMPLE").is_none() {
+                return;
+            }
+            println!("SAMPLE {phase}");
+            let until = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < until {
+                if manager.needs_event_pump() {
+                    manager.poll_and_refresh();
+                }
+                std::thread::sleep(Duration::from_millis(24));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let config = production_config(
+            Some(root.path()),
+            state.path().into(),
+            ShellOptions::default(),
+        );
+        assert_eq!(
+            config.terminal_root,
+            Some(root.path().canonicalize().unwrap())
+        );
+        let service = config.terminal.unwrap();
+        let mut manager = TerminalManager::new(Some(service.clone()), config.terminal_root);
+        assert_eq!(manager.session_count(), 0);
+        sample(&mut manager, "before");
+        let id = manager.open_session(TerminalShell::PowerShell).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while service.state(id) != Ok(TerminalState::Running) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        run(&mut manager, "'NEXO-' + 'READY'", "NEXO-READY");
+        sample(&mut manager, "idle");
+        run(
+            &mut manager,
+            "npm.cmd --version; if ($LASTEXITCODE -eq 0) { 'NEXO-' + 'NPM' }",
+            "NEXO-NPM",
+        );
+        run(
+            &mut manager,
+            "$env:NG_CLI_ANALYTICS='false'; ng.cmd version; if ($LASTEXITCODE -eq 0) { 'NEXO-' + 'ANGULAR' }",
+            "NEXO-ANGULAR",
+        );
+        run(
+            &mut manager,
+            "function prompt { 'BACK-' + 'HERE> ' }; 'NEXO-' + 'WAIT'; Start-Sleep 60",
+            "NEXO-WAIT",
+        );
+        assert_eq!(
+            manager.handle_ctrl_c(),
+            nexo_ui::terminal::CtrlCOutcome::SentInterrupt
+        );
+        wait_for(&mut manager, "BACK-HERE>");
+        run(&mut manager, "'NEXO-' + 'INTERRUPTED'", "NEXO-INTERRUPTED");
+        manager.close_session(id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while service.state(id) != Ok(TerminalState::Closed) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        sample(&mut manager, "closed");
+    }
 
     #[test]
     fn recent_recorder_records_only_accepted_candidates_in_order() {

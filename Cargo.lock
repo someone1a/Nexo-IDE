@@ -3389,6 +3389,7 @@ dependencies = [
  "nexo-editor-core",
  "nexo-formatter",
  "nexo-settings",
+ "nexo-terminal",
  "nexo-ui",
  "nexo-workspace",
  "sha2 0.10.9",
