@@ -259,3 +259,24 @@ fn accepts_cmd_input_and_preserves_canonical_windows_cwd() {
     service.close(id).unwrap();
     wait(|| service.state(id) == Ok(TerminalState::Closed));
 }
+
+#[test]
+fn concurrent_shells_keep_independent_state_and_lifetime() {
+    let fixture = Fixture::new();
+    let service = DesktopTerminal::new();
+    let events = service.take_events().unwrap();
+    let ps = open(&service, &fixture.0, TerminalShell::PowerShell);
+    let cmd = open(&service, &fixture.0, TerminalShell::Cmd);
+    assert_ne!(ps, cmd);
+    command(&service, ps, "$env:NEXO_TAB='PS'; 'READY-' + $env:NEXO_TAB");
+    command(&service, cmd, "set NEXO_TAB=CMD");
+    command(&service, cmd, "echo READY-%NEXO_TAB%");
+    find(&service, &events, cmd, "READY-CMD");
+    find(&service, &events, ps, "READY-PS");
+    service.close(cmd).unwrap();
+    wait(|| service.state(cmd) == Ok(TerminalState::Closed));
+    command(&service, ps, "'SURVIVED-' + $env:NEXO_TAB");
+    find(&service, &events, ps, "SURVIVED-PS");
+    service.shutdown().unwrap();
+    wait(|| service.state(ps) == Ok(TerminalState::Closed));
+}
