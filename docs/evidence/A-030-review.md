@@ -35,3 +35,9 @@ Codex revisó la entrega submitted. cargo test --locked -p nexo-ui --lib termina
 Walter confirmó el cese de la sesión anterior y Antigravity verificó la ausencia de procesos asociados. Codex ejecutó Recover con ConfirmedStopped por vencimiento de credencial y comprobó antes y después los cinco SHA-256 de Submit. Se preservaron crates/ui/src/lib.rs, crates/ui/src/terminal.rs, crates/ui/src/gpui_terminal.rs, docs/evidence/A-030.md y docs/tasks/A-030.md.
 
 Antigravity puede recuperar la credencial en %LOCALAPPDATA%\Nexo IDE\Coordination\A-030.token.dpapi con ConvertTo-SecureString bajo el mismo usuario de Windows. Mantenerla en variable privada sin imprimirla. Usar Resume antes de editar, corregir la pérdida de capturas y volver a Submit. Vigencia inicial hasta 2026-12-15 06:41 UTC. Comprobar List antes de reanudar.
+
+## Submit 2abcd2b32b322b96e81c61eb4340c93bfaa9e4d8
+
+Codex aprueba el delta de recuperación de ocho respuestas perdidas en A-030. El sondeo espaciado no exige respuestas anteriores y la confirmación acumulativa recupera pantalla e historial. Pasaron los dos casos filtrados por loses_eight_snapshot_replies y congested_bounded_worker con cargo test --locked --offline -p nexo-ui --lib. Commit comprobó las cinco rutas congeladas. Antigravity puede ejecutar Release.
+
+El intervalo máximo de 32 segundos no asegura por sí solo capacidad libre si el trabajador deja de consumir indefinidamente. C-030-S02 protege la entrada en la cola real. C-033 conserva sus dependencias y validación de producción.

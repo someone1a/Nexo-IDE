@@ -51,6 +51,8 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [C-030](C-030.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
 | [C-030-S01](C-030-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
 | [A-030](A-030.md) | Antigravity | REVIEW | [A-010](A-010.md) | 3 |
+| [C-030-S02](C-030-S02.md) | Codex | READY | [C-014](C-014.md) | 3 |
+| [C-031-S01](C-031-S01.md) | Codex | READY | [C-014](C-014.md) | 3 |
 | [C-031](C-031.md) | Codex | TODO | [C-023](C-023.md) | 3 |
 | [A-031](A-031.md) | Antigravity | TODO | [C-031](C-031.md), [A-030](A-030.md) | 3 |
 | [C-032-S01](C-032-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
@@ -60,7 +62,7 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [A-032](A-032.md) | Antigravity | TODO | [C-032](C-032.md) | 3 |
 | [C-033-S01](C-033-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
 | [C-033](C-033.md) | Codex | TODO | [C-023](C-023.md), [C-030](C-030.md), [A-030](A-030.md), [A-031](A-031.md), [A-032](A-032.md) | 3 |
-| [C-034](C-034.md) | Codex | READY | [C-014](C-014.md) | 3 |
+| [C-034](C-034.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
 | [A-034](A-034.md) | Antigravity | TODO | [C-034](C-034.md) | 3 |
 | [C-040](C-040.md) | Codex | TODO | [C-033](C-033.md) | 4 |
 | [A-040](A-040.md) | Antigravity | TODO | [C-040](C-040.md) | 4 |
