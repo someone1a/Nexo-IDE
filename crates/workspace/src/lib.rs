@@ -6,7 +6,7 @@ mod explorer;
 pub mod search;
 
 #[cfg(windows)]
-pub use explorer::{index, is_explorer_recovery_name};
+pub use explorer::{index, is_explorer_recovery_name, live};
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};

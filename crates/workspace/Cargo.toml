@@ -11,6 +11,9 @@ regex = "1"
 nexo-contracts = { path = "../contracts" }
 
 [target.'cfg(windows)'.dependencies]
+getrandom = "0.4"
+httparse = "1"
+percent-encoding = "2"
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

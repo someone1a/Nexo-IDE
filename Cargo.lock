@@ -3472,8 +3472,11 @@ name = "nexo-workspace"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "getrandom 0.4.3",
  "globset",
+ "httparse",
  "nexo-contracts",
+ "percent-encoding",
  "regex",
  "tempfile",
  "windows-sys 0.61.2",
