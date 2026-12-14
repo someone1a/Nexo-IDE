@@ -3427,6 +3427,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexo-lsp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "nexo-settings"
 version = "0.1.0"
 dependencies = [
