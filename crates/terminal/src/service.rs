@@ -96,6 +96,12 @@ impl DesktopTerminal {
         if !permitted {
             return Err(TerminalError::InvalidSession);
         }
+        // All producers hold the status lock through try_send. Only the
+        // consumer can change occupancy here, and it can only free slots.
+        // A lost event must not cost a permit after the worker took its command.
+        if matches!(command, Command::Snapshot(..)) && session.commands.len() >= COMMANDS / 2 {
+            return Err(TerminalError::QueueFull);
+        }
         session.commands.try_send(command).map_err(|error| {
             if error.is_full() {
                 TerminalError::QueueFull
@@ -491,6 +497,34 @@ mod tests {
         assert_eq!(service.state(id), Ok(TerminalState::Closing));
         assert_eq!(notice.try_recv(), Ok(()));
         assert!(notice.try_recv().is_err());
+    }
+
+    #[test]
+    fn stalled_snapshot_probes_leave_input_capacity_and_recover_without_events() {
+        let service = DesktopTerminal::new();
+        let (commands, requests) = bounded(COMMANDS);
+        let (wake, _notice) = bounded(1);
+        let id = TerminalId(1);
+        let session = Arc::new(Session {
+            status: Mutex::new(TerminalState::Running),
+            commands,
+            wake,
+        });
+        service.sessions.lock().unwrap().records.insert(id, session);
+        for request in 1..=1024 {
+            let result = service.snapshot(id, TerminalViewport::Screen, request);
+            if request <= (COMMANDS / 2) as u64 {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err(TerminalError::QueueFull));
+            }
+        }
+        for _ in 0..COMMANDS / 2 {
+            service.input(id, TerminalInput::Text("x".into())).unwrap();
+        }
+        assert_eq!(requests.len(), COMMANDS);
+        assert_eq!(requests.try_iter().count(), COMMANDS);
+        assert_eq!(service.snapshot(id, TerminalViewport::Screen, 1025), Ok(()));
     }
 
     #[test]
