@@ -2,6 +2,7 @@
 
 pub mod explorer;
 pub mod formatter;
+pub mod git;
 pub mod recent;
 pub mod terminal;
 
