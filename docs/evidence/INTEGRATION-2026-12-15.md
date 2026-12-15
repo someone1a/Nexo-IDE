@@ -23,3 +23,9 @@ A-027-S01, A-024 y A-025 están READY. Revisamos reservas, archivos y referencia
 OpenCode puede aportar un parche y evidencia desde un directorio aislado. El protocolo actual valida únicamente Codex y Antigravity, exige propietario reconocido en la ficha y concentra Grant, Recover y Commit en Codex. Para admitir un tercer propietario se requiere acordar rutas y responsabilidades y probar colisiones, expiración, rotación, congelación y el rechazo de escrituras Git fuera de Codex. La incorporación formal queda como decisión de coordinación. Un parche del autor tampoco satisface una revisión independiente de ese mismo parche.
 
 C-023 sigue detrás de A-022. A-022 espera cerrar A-021 y C-022. Los gates de Developer Preview siguen vigentes.
+
+## Continuación desde 2bac4d5
+
+Los prototipos de Qwen quedan descartados como candidatos. Se conservaron los archivos originales y se volvieron a comprobar las huellas del parche de búsqueda y de la entrada de Live Server. C-021-S01 y C-034-S01 reutilizarán los backends del repositorio.
+
+Walter autorizó preservar el borrador de desktop.rs y restaurar solo la ruta. Se verificaron HEAD, índice, ausencia de reservas activas y la huella observada del borrador antes de operar. El respaldo local quedó en .nexo/desktop-draft-9123e2a6/desktop.rs con SHA-256 9123E2A6F486B1FFC6616A8AEE8F69DE84D6C7A45B91210F86B9B908D399A77B. La restauración acotada dejó la ruta igual a HEAD. Los archivos auxiliares preexistentes se conservaron. C-021-S01 queda en TODO por A-021-S01.
