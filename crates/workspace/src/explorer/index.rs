@@ -4,6 +4,9 @@ use super::{
     WorkspaceFiles, is_explorer_recovery_name, map_io, open_entry, options, pin_directory, stamp,
     validate_name,
 };
+#[path = "path_completion.rs"]
+mod path_completion;
+pub use path_completion::{PathContext, PathSuggestion};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
