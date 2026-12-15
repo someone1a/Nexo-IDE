@@ -346,10 +346,16 @@ impl TerminalPanelView {
             return;
         }
 
+        // GPUI on Windows reports VK_SPACE as "space" without a key_char.
+        let text = ev
+            .keystroke
+            .key_char
+            .as_deref()
+            .or_else(|| (key_str == "space").then_some(" "));
         if !mods.control
             && !mods.alt
             && !mods.platform
-            && let Some(text) = ev.keystroke.key_char.as_deref()
+            && let Some(text) = text
             && !text.is_empty()
             && !text.chars().any(char::is_control)
         {
@@ -1120,6 +1126,7 @@ mod tests {
         struct MockUiTerminalService {
             tx: SyncSender<TerminalEvent>,
             rx: Mutex<Option<Receiver<TerminalEvent>>>,
+            inputs: Mutex<Vec<(TerminalId, TerminalInput)>>,
             resizes: Mutex<Vec<(TerminalId, TerminalSize)>>,
             snapshots: Mutex<Vec<(TerminalId, TerminalViewport, u64)>>,
             closed: Mutex<Vec<TerminalId>>,
@@ -1132,6 +1139,7 @@ mod tests {
                 Arc::new(Self {
                     tx,
                     rx: Mutex::new(Some(rx)),
+                    inputs: Mutex::new(Vec::new()),
                     resizes: Mutex::new(Vec::new()),
                     snapshots: Mutex::new(Vec::new()),
                     closed: Mutex::new(Vec::new()),
@@ -1187,7 +1195,8 @@ mod tests {
                 Ok(id)
             }
 
-            fn input(&self, _id: TerminalId, _input: TerminalInput) -> Result<(), TerminalError> {
+            fn input(&self, id: TerminalId, input: TerminalInput) -> Result<(), TerminalError> {
+                self.inputs.lock().unwrap().push((id, input));
                 Ok(())
             }
 
@@ -1331,6 +1340,83 @@ mod tests {
                     let last_layout = panel.read(cx).last_layout.as_ref().expect("layout painted");
                     assert_eq!(last_layout.rows.len(), 2);
                     assert!(f32::from(last_layout.rows[1].shaped.width) > 0.0);
+
+                    let mut expected = Vec::new();
+                    for ch in "node --version".chars() {
+                        let (key, key_char) = if ch == ' ' {
+                            ("space".into(), None)
+                        } else {
+                            (ch.to_string(), Some(ch.to_string()))
+                        };
+                        let event = KeyDownEvent {
+                            keystroke: gpui::Keystroke {
+                                key,
+                                key_char,
+                                modifiers: gpui::Modifiers::default(),
+                            },
+                            is_held: false,
+                        };
+                        panel.update(cx, |view, cx| view.on_key_down(&event, window, cx));
+                        expected.push((id, TerminalInput::Text(ch.to_string())));
+                    }
+                    for (key_char, modifiers, is_held, sends_space) in [
+                        (
+                            Some(" ".to_owned()),
+                            gpui::Modifiers::default(),
+                            false,
+                            true,
+                        ),
+                        (
+                            None,
+                            gpui::Modifiers {
+                                shift: true,
+                                ..Default::default()
+                            },
+                            true,
+                            true,
+                        ),
+                        (
+                            None,
+                            gpui::Modifiers {
+                                control: true,
+                                ..Default::default()
+                            },
+                            false,
+                            false,
+                        ),
+                        (
+                            None,
+                            gpui::Modifiers {
+                                alt: true,
+                                ..Default::default()
+                            },
+                            false,
+                            false,
+                        ),
+                        (
+                            None,
+                            gpui::Modifiers {
+                                platform: true,
+                                ..Default::default()
+                            },
+                            false,
+                            false,
+                        ),
+                    ] {
+                        let event = KeyDownEvent {
+                            keystroke: gpui::Keystroke {
+                                key: "space".into(),
+                                key_char,
+                                modifiers,
+                            },
+                            is_held,
+                        };
+                        panel.update(cx, |view, cx| view.on_key_down(&event, window, cx));
+                        if sends_space {
+                            expected.push((id, TerminalInput::Text(" ".into())));
+                        }
+                    }
+                    assert_eq!(*service.inputs.lock().unwrap(), expected);
 
                     // 2. Test extreme collapsed container & exact canvas heights 0, 1, 19, 20 px with active scrollback offset.
                     panel.update(cx, |view, _| {
