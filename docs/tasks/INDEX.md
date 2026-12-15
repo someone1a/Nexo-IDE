@@ -29,15 +29,15 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [C-020-S01](C-020-S01.md) | Codex | DONE | [C-020](C-020.md) | 2 |
 | [A-020](A-020.md) | Antigravity | REVIEW | [C-020](C-020.md) | 2 |
 | [A-020-S01](A-020-S01.md) | Antigravity | TODO | [A-020](A-020.md) | 2 |
-| [C-021](C-021.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
-| [A-021](A-021.md) | Antigravity | TODO | [C-021](C-021.md) | 2 |
+| [C-021](C-021.md) | Codex | DONE | [C-014](C-014.md) | 2 |
+| [A-021](A-021.md) | Antigravity | READY | [C-021](C-021.md) | 2 |
 | [C-022](C-022.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [C-022-S01](C-022-S01.md) | Codex | DONE | [C-014](C-014.md) | 2 |
 | [C-022-S02](C-022-S02.md) | Codex | DONE | [C-022-S01](C-022-S01.md) | 2 |
 | [C-022-S03](C-022-S03.md) | Codex | REVIEW | [C-022-S02](C-022-S02.md) | 2 |
 | [A-022-S01](A-022-S01.md) | Antigravity | DONE | [C-022-S01](C-022-S01.md) | 2 |
 | [A-022](A-022.md) | Antigravity | TODO | [A-021](A-021.md), [C-022](C-022.md) | 2 |
-| [C-023-S01](C-023-S01.md) | Codex | READY | [C-014](C-014.md) | 2 |
+| [C-023-S01](C-023-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [C-023](C-023.md) | Codex | TODO | [A-022](A-022.md) | 2 |
 | [C-024](C-024.md) | Codex | DONE | [C-014](C-014.md) | 2 |
 | [C-024-S01](C-024-S01.md) | Codex | DONE | [C-024](C-024.md) | 2 |
@@ -59,12 +59,12 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [A-031](A-031.md) | Antigravity | TODO | [C-031](C-031.md), [A-030](A-030.md) | 3 |
 | [C-032-S01](C-032-S01.md) | Codex | DONE | [C-014](C-014.md) | 3 |
 | [C-032-S02](C-032-S02.md) | Codex | DONE | [C-014](C-014.md) | 3 |
-| [C-032-S03](C-032-S03.md) | Codex | REVIEW | [C-032-S01](C-032-S01.md), [C-032-S02](C-032-S02.md) | 3 |
+| [C-032-S03](C-032-S03.md) | Codex | DONE | [C-032-S01](C-032-S01.md), [C-032-S02](C-032-S02.md) | 3 |
 | [C-032-S04](C-032-S04.md) | Codex | REVIEW | [C-032-S01](C-032-S01.md), [C-032-S02](C-032-S02.md) | 3 |
 | [C-032](C-032.md) | Codex | TODO | [C-023](C-023.md) | 3 |
 | [A-032](A-032.md) | Antigravity | TODO | [C-032](C-032.md) | 3 |
 | [C-033-S01](C-033-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
-| [C-033-S02](C-033-S02.md) | Codex | READY | [C-014](C-014.md) | 3 |
+| [C-033-S02](C-033-S02.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
 | [C-033](C-033.md) | Codex | TODO | [C-023](C-023.md), [C-030](C-030.md), [A-030](A-030.md), [A-031](A-031.md), [A-032](A-032.md) | 3 |
 | [C-034](C-034.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
 | [A-034](A-034.md) | Antigravity | TODO | [C-034](C-034.md) | 3 |
