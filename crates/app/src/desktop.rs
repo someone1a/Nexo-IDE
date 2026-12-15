@@ -15,6 +15,11 @@ use nexo_ui::explorer::{
     OpenedWorkspaceFile, SaveFailure, SaveOutcome, WorkspaceBackend, WorkspaceEntry,
     WorkspaceEntryKind, next_workspace_id,
 };
+use nexo_ui::search::{
+    GlobalSearchError, GlobalSearchHit, GlobalSearchRequest, GlobalSearchSummary,
+    WorkspaceSearchBackend, send_hit_cancellable,
+};
+use nexo_workspace::search::{SearchError, SearchQuery};
 use nexo_workspace::{EntryKind, WorkspaceFiles, is_explorer_recovery_name};
 
 pub struct DesktopWorkspace {
@@ -187,6 +192,63 @@ impl WorkspaceBackend for DesktopWorkspace {
     fn explorer_mutations(&self) -> Option<&dyn ExplorerMutations> {
         Some(self)
     }
+
+    fn search_backend(&self) -> Option<&dyn WorkspaceSearchBackend> {
+        Some(self)
+    }
+}
+
+impl WorkspaceSearchBackend for DesktopWorkspace {
+    fn search_global(
+        &self,
+        request: &GlobalSearchRequest,
+        cancelled: &std::sync::atomic::AtomicBool,
+        sender: &std::sync::mpsc::SyncSender<GlobalSearchHit>,
+    ) -> Result<GlobalSearchSummary, GlobalSearchError> {
+        let excludes: Vec<_> = request.excludes.iter().map(String::as_str).collect();
+        let result = SearchQuery::compile(
+            &request.pattern,
+            request.regex,
+            request.case_sensitive,
+            &excludes,
+        )
+        .and_then(|query| {
+            let mut previous = PathBuf::new();
+            let mut snapshot: std::sync::Arc<str> = "".into();
+            query.visit_global(&self.files, cancelled, |path, bytes, text| {
+                if previous != path {
+                    previous = path.to_owned();
+                    snapshot = text.into();
+                }
+                send_hit_cancellable(
+                    sender,
+                    GlobalSearchHit {
+                        path: path.to_owned(),
+                        bytes,
+                        snapshot: Some(snapshot.clone()),
+                    },
+                    cancelled,
+                )
+                .map_err(|_| SearchError::Cancelled)
+            })
+        });
+        result
+            .map(|summary| GlobalSearchSummary {
+                hits: summary.hits,
+                skipped: summary.skipped,
+                truncated: summary.truncated,
+            })
+            .map_err(|error| match error {
+                SearchError::InvalidPattern => {
+                    GlobalSearchError::InvalidPattern(request.pattern.clone())
+                }
+                SearchError::InvalidExclusion => {
+                    GlobalSearchError::InvalidExclusion(request.excludes.join(", "))
+                }
+                SearchError::Cancelled => GlobalSearchError::Cancelled,
+                SearchError::Workspace(error) => GlobalSearchError::Workspace(error),
+            })
+    }
 }
 
 fn verify_exact_effective_path(
@@ -274,6 +336,93 @@ impl ExplorerMutations for DesktopWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_regex_keeps_the_matched_snapshot_through_preview() {
+        use nexo_contracts::Revision;
+        use nexo_ui::search::{
+            OpenDocumentSnapshot, SearchState, SearchWorkerEvent, apply_disk_replacements,
+            run_search_worker,
+        };
+        use std::sync::{Arc, atomic::AtomicBool, mpsc};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let dirty = PathBuf::from("dirty.ts");
+        let disk = PathBuf::from("disk.ts");
+        let original = "pad\r\ncafé42\r\n";
+        std::fs::write(root.path().join(&disk), original).unwrap();
+        std::fs::write(root.path().join(&dirty), "café43").unwrap();
+        std::fs::write(root.path().join("ignored.ts"), "café44").unwrap();
+        let backend = Arc::new(DesktopWorkspace::open(root.path(), state.path().into()).unwrap());
+        let request = GlobalSearchRequest {
+            pattern: "^café[0-9]+".into(),
+            regex: true,
+            case_sensitive: true,
+            excludes: vec!["ignored.ts".into()],
+        };
+        let (tx, rx) = mpsc::sync_channel(8);
+        run_search_worker(
+            backend.clone(),
+            request,
+            vec![OpenDocumentSnapshot {
+                path: dirty,
+                revision: Revision(9),
+                read_only: false,
+                text: "xxxxx43".into(),
+            }],
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        );
+        let mut search = SearchState::new();
+        let ws = (backend.workspace_id(), 1);
+        let (seq, _) =
+            search.begin_search(ws, "^café[0-9]+".into(), "ignored.ts".into(), true, true);
+        for event in rx {
+            match event {
+                SearchWorkerEvent::Batch(batch) => assert!(search.accept_batch(ws, seq, batch)),
+                SearchWorkerEvent::Finished(summary) => {
+                    assert_eq!((summary.hits, summary.skipped), (1, 1));
+                    assert!(search.finish_search(ws, seq, summary));
+                }
+                SearchWorkerEvent::Error(error) => panic!("{error:?}"),
+            }
+        }
+        assert_eq!(search.groups[0].path, disk);
+        assert_eq!(search.groups[0].hits[0].match_text, "café42");
+        let preview = search
+            .build_preview("replacement".into(), |_| None)
+            .unwrap();
+
+        // Same bytes at the same offset, but no longer at the start of a line.
+        let changed = "pad  café42\r\n";
+        std::fs::write(root.path().join(&disk), changed).unwrap();
+        let outcome = apply_disk_replacements(backend.as_ref(), &preview.files);
+        assert_eq!((outcome.applied_hits, outcome.skipped_stale), (0, 1));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(&disk)).unwrap(),
+            changed
+        );
+
+        std::fs::write(root.path().join(&disk), original).unwrap();
+        let outcome = apply_disk_replacements(backend.as_ref(), &preview.files);
+        assert_eq!(outcome.applied_hits, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(&disk)).unwrap(),
+            "pad\r\nreplacement\r\n"
+        );
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let invalid = GlobalSearchRequest {
+            pattern: "(".into(),
+            regex: true,
+            case_sensitive: true,
+            excludes: vec![],
+        };
+        assert!(matches!(
+            backend.search_global(&invalid, &AtomicBool::new(false), &tx),
+            Err(GlobalSearchError::InvalidPattern(_))
+        ));
+    }
+
     use super::*;
     use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryKind as Kind};
     use nexo_contracts::{Edit, TextRange};

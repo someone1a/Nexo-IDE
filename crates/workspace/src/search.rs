@@ -118,6 +118,25 @@ impl SearchQuery {
         cancelled: &AtomicBool,
         sender: &SyncSender<SearchHit>,
     ) -> Result<SearchSummary, SearchError> {
+        self.visit_global(workspace, cancelled, |path, bytes, _| {
+            send(
+                sender,
+                cancelled,
+                SearchHit {
+                    path: path.to_owned(),
+                    bytes,
+                },
+            )
+        })
+    }
+
+    /// Visit matches with the exact bounded snapshot used to compute their ranges.
+    pub fn visit_global(
+        &self,
+        workspace: &WorkspaceFiles,
+        cancelled: &AtomicBool,
+        mut emit: impl FnMut(&Path, Range<usize>, &str) -> Result<(), SearchError>,
+    ) -> Result<SearchSummary, SearchError> {
         let mut pending = vec![(PathBuf::new(), EntryKind::Directory)];
         let mut visited = 0;
         let mut remaining_bytes = MAX_TOTAL_BYTES;
@@ -179,16 +198,7 @@ impl SearchQuery {
                 &self.regex,
                 &text,
                 cancelled,
-                |bytes| {
-                    send(
-                        sender,
-                        cancelled,
-                        SearchHit {
-                            path: path.clone(),
-                            bytes,
-                        },
-                    )
-                },
+                |bytes| emit(&path, bytes, &text),
                 summary,
             )?;
         }

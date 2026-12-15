@@ -3718,7 +3718,13 @@ impl NexoShellView {
                         &hit.bytes,
                         Some(hit.match_text.as_str()),
                     );
-                    if provenance_ok && range_ok {
+                    if provenance_ok
+                        && range_ok
+                        && hit
+                            .snapshot
+                            .as_deref()
+                            .is_none_or(|text| text == ed.model.text())
+                    {
                         ed.select_utf8_range(hit.source_revision, hit.bytes.clone(), cx)
                             .is_ok()
                     } else {
@@ -3770,6 +3776,10 @@ impl NexoShellView {
                             return;
                         }
                         let valid_slice = !hit.from_open_buffer
+                            && hit
+                                .snapshot
+                                .as_deref()
+                                .is_none_or(|text| text == opened.text)
                             && validate_utf8_hit(
                                 &opened.text,
                                 &hit.bytes,
@@ -3899,6 +3909,13 @@ impl NexoShellView {
                     let applied = editor.update(cx, |ed, cx| {
                         let current_rev = ed.model.revision();
                         let text = ed.model.text();
+                        if file
+                            .snapshot
+                            .as_deref()
+                            .is_some_and(|snapshot| snapshot != text)
+                        {
+                            return Err(selected.len());
+                        }
                         let mut verified = Vec::new();
                         let mut expected_rev = None;
                         let mut skipped_here = 0usize;

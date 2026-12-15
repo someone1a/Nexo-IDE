@@ -44,6 +44,8 @@ pub struct GlobalSearchRequest {
 pub struct GlobalSearchHit {
     pub path: PathBuf,
     pub bytes: Range<usize>,
+    /// Exact disk snapshot from the production backend.
+    pub snapshot: Option<Arc<str>>,
 }
 
 /// Final counters for a completed global search.
@@ -120,6 +122,7 @@ pub struct SearchMatchEntry {
     pub source_revision: Option<Revision>,
     pub from_open_buffer: bool,
     pub stale: bool,
+    pub snapshot: Option<Arc<str>>,
 }
 
 /// Matches grouped by workspace-relative file path.
@@ -163,6 +166,7 @@ pub struct FileReplacePreview {
     pub read_only: bool,
     pub blocked_by_explorer: bool,
     pub items: Vec<ReplacePreviewItem>,
+    pub snapshot: Option<Arc<str>>,
 }
 
 /// Full preview plan across open tabs and disk files.
@@ -712,6 +716,7 @@ pub fn fallback_search_global(
                             GlobalSearchHit {
                                 path: opened.relative_path.clone(),
                                 bytes,
+                                snapshot: None,
                             },
                             cancelled,
                         )?;
@@ -877,7 +882,9 @@ pub fn run_search_worker(
     let producer = std::thread::Builder::new()
         .name("nexo-search-producer".into())
         .spawn(move || -> Result<GlobalSearchSummary, GlobalSearchError> {
-            if let Some(search_backend) = prod_backend.search_backend() {
+            if prod_req.regex
+                && let Some(search_backend) = prod_backend.search_backend()
+            {
                 search_backend.search_global(&prod_req, &prod_cancel, &hit_tx)
             } else {
                 fallback_search_global(
@@ -926,9 +933,10 @@ pub fn run_search_worker(
 
         // Read disk snapshot (cached per exact path) so we never project stale disk ranges
         // onto a modified open tab buffer solely by UTF-8 boundary coincidence.
-        let need_read = cached_disk_file
-            .as_ref()
-            .is_none_or(|(cached_key, _)| cached_key != &key);
+        let need_read = hit.snapshot.is_none()
+            && cached_disk_file
+                .as_ref()
+                .is_none_or(|(cached_key, _)| cached_key != &key);
         if need_read {
             match backend.read(&hit.path) {
                 Ok(opened) => {
@@ -941,12 +949,16 @@ pub fn run_search_worker(
                 }
             }
         }
-        let Some((_, ref disk_text)) = cached_disk_file else {
+        let Some(disk_text) = hit
+            .snapshot
+            .as_deref()
+            .or_else(|| cached_disk_file.as_ref().map(|(_, text)| text.as_str()))
+        else {
             skipped_on_read += 1;
             continue;
         };
         let entry = if let Some(open_doc) = open_map.get(&key) {
-            if open_doc.text == *disk_text && validate_utf8_hit(&open_doc.text, &hit.bytes, None) {
+            if open_doc.text == disk_text && validate_utf8_hit(&open_doc.text, &hit.bytes, None) {
                 build_match_entry(
                     next_hit_id,
                     &open_doc.path,
@@ -962,10 +974,11 @@ pub fn run_search_worker(
             build_match_entry(next_hit_id, &hit.path, disk_text, hit.bytes, None, false)
         };
 
-        let Some(entry) = entry else {
+        let Some(mut entry) = entry else {
             skipped_on_read += 1;
             continue;
         };
+        entry.snapshot = hit.snapshot;
         next_hit_id += 1;
         disk_hits_accepted += 1;
         batch.push(entry);
@@ -1083,6 +1096,7 @@ fn build_match_entry(
         source_revision,
         from_open_buffer,
         stale: false,
+        snapshot: None,
     })
 }
 
@@ -1144,6 +1158,18 @@ pub fn apply_disk_replacements(
                 continue;
             }
         };
+        if file
+            .snapshot
+            .as_deref()
+            .is_some_and(|text| text != opened.text)
+        {
+            outcome.skipped_stale += selected.len();
+            outcome.errors.push(format!(
+                "{}: cambió la instantánea del archivo; vuelve a buscar.",
+                file.display_path,
+            ));
+            continue;
+        }
         let edits: Vec<(Range<usize>, &str, &str)> = selected
             .iter()
             .map(|item| {
@@ -1359,6 +1385,7 @@ impl SearchState {
             let from_open_buffer = open_info.is_some();
 
             let mut items = Vec::new();
+            let mut snapshot = None;
             for hit in &group.hits {
                 if hit.stale {
                     continue;
@@ -1374,6 +1401,9 @@ impl SearchState {
                     && info.is_dirty
                 {
                     continue;
+                }
+                if snapshot.is_none() {
+                    snapshot = hit.snapshot.clone();
                 }
                 let after_line = build_preview_after_line(
                     &hit.line_preview,
@@ -1402,6 +1432,7 @@ impl SearchState {
                     read_only,
                     blocked_by_explorer: blocked,
                     items,
+                    snapshot,
                 });
             }
         }
@@ -1623,6 +1654,7 @@ mod tests {
                         GlobalSearchHit {
                             path: PathBuf::from(format!("f{i}.ts")),
                             bytes: 0..4,
+                            snapshot: None,
                         },
                         cancelled,
                     )?;
@@ -1681,6 +1713,7 @@ mod tests {
             source_revision: None,
             from_open_buffer: false,
             stale: false,
+            snapshot: None,
         };
         assert!(!state.accept_batch(ws1, seq1, vec![stale_item.clone()]));
         assert!(!state.accept_batch(ws2, _seq2, vec![stale_item]));
@@ -1982,12 +2015,14 @@ mod tests {
                     .send(GlobalSearchHit {
                         path: PathBuf::from("src/app.ts"),
                         bytes: 0..5,
+                        snapshot: None,
                     })
                     .unwrap();
                 sender
                     .send(GlobalSearchHit {
                         path: PathBuf::from("src/clean.ts"),
                         bytes: 0..5,
+                        snapshot: None,
                     })
                     .unwrap();
                 Ok(GlobalSearchSummary {
