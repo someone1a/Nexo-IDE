@@ -11,6 +11,22 @@ pub enum ExplorerEntryKind {
     Directory,
 }
 
+/// The editor determines the context of the active path literal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathContext {
+    TypeScriptImport,
+    JavaScriptImport,
+    HtmlResource,
+    CssResource,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PathSuggestion {
+    /// Replace the full typed prefix. A trailing slash invites another query.
+    pub insert: String,
+    pub is_directory: bool,
+}
+
 /// Provider-defined identity and version data. Consumers pass it back unchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExplorerEntryStamp {

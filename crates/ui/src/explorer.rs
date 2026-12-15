@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nexo_contracts::explorer::{PathContext, PathSuggestion};
 use nexo_contracts::{ServiceError, WorkspaceId};
 
 use crate::tabs::TabManager;
@@ -110,6 +111,16 @@ pub trait WorkspaceBackend: Send + Sync {
 
     /// Start and poll on a background worker. Drop cancels observation.
     fn watch_tree(&self) -> Option<WorkspaceTreeWatch> {
+        None
+    }
+
+    /// Run on a worker. None means there is no usable index yet.
+    fn complete_path(
+        &self,
+        _document: &Path,
+        _prefix: &str,
+        _context: PathContext,
+    ) -> Option<Vec<PathSuggestion>> {
         None
     }
 }

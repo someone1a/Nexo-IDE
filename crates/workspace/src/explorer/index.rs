@@ -6,7 +6,7 @@ use super::{
 };
 #[path = "path_completion.rs"]
 mod path_completion;
-pub use path_completion::{PathContext, PathSuggestion};
+pub use nexo_contracts::explorer::{PathContext, PathSuggestion};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,

@@ -1,26 +1,10 @@
-use super::FileIndex;
+use super::{FileIndex, PathContext, PathSuggestion};
 use std::{
     collections::BTreeSet,
     path::{Component, Path},
 };
 
 const MAX_SUGGESTIONS: usize = 64;
-
-/// The editor determines the literal's context from the active document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathContext {
-    TypeScriptImport,
-    JavaScriptImport,
-    HtmlResource,
-    CssResource,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PathSuggestion {
-    /// Replace the full typed prefix. A trailing slash invites the next query.
-    pub insert: String,
-    pub is_directory: bool,
-}
 
 impl FileIndex {
     /// Query the bounded workspace index on a worker. Returned strings are

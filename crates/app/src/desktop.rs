@@ -2,10 +2,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use nexo_contracts::explorer::{
     ExplorerMutation, ExplorerMutationError, ExplorerMutationResult, ExplorerMutations,
-    ExplorerTarget,
+    ExplorerTarget, PathContext, PathSuggestion,
 };
 use nexo_contracts::recent::RecentWorkspaceService;
 use nexo_contracts::{ServiceError, WorkspaceId};
@@ -19,12 +20,14 @@ use nexo_ui::search::{
     GlobalSearchError, GlobalSearchHit, GlobalSearchRequest, GlobalSearchSummary,
     WorkspaceSearchBackend, send_hit_cancellable,
 };
+use nexo_workspace::index::FileIndex;
 use nexo_workspace::search::{SearchError, SearchQuery};
 use nexo_workspace::{EntryKind, WorkspaceFiles, is_explorer_recovery_name};
 
 pub struct DesktopWorkspace {
     id: WorkspaceId,
-    files: std::sync::Arc<WorkspaceFiles>,
+    files: Arc<WorkspaceFiles>,
+    path_index: Arc<RwLock<Option<Arc<FileIndex>>>>,
     name: String,
     state_path: PathBuf,
 }
@@ -72,7 +75,8 @@ impl DesktopWorkspace {
             .into_owned();
         Ok(Self {
             id: next_workspace_id(),
-            files: std::sync::Arc::new(files),
+            files: Arc::new(files),
+            path_index: Arc::default(),
             name,
             state_path,
         })
@@ -198,10 +202,10 @@ impl WorkspaceBackend for DesktopWorkspace {
     }
 
     fn watch_tree(&self) -> Option<WorkspaceTreeWatch> {
-        use nexo_workspace::index::FileIndex;
-        use std::{collections::BTreeSet, sync::Arc, time::Duration};
+        use std::{collections::BTreeSet, time::Duration};
 
         let watcher = self.files.watch_files(Duration::from_millis(400)).ok()?;
+        let path_index = self.path_index.clone();
         let mut previous: Option<Arc<FileIndex>> = None;
         Some(Box::new(move || {
             let next = watcher.updates().try_recv().ok()?.ok()?;
@@ -236,6 +240,9 @@ impl WorkspaceBackend for DesktopWorkspace {
                     .map(Path::to_owned)
                     .collect()
             });
+            if let Ok(mut index) = path_index.write() {
+                *index = Some(next.clone());
+            }
             previous = Some(next);
             if quick_open_files.is_none()
                 && changed_parents.as_ref().is_some_and(BTreeSet::is_empty)
@@ -247,6 +254,16 @@ impl WorkspaceBackend for DesktopWorkspace {
                 quick_open_files,
             })
         }))
+    }
+
+    fn complete_path(
+        &self,
+        document: &Path,
+        prefix: &str,
+        context: PathContext,
+    ) -> Option<Vec<PathSuggestion>> {
+        let index = self.path_index.read().ok()?.clone()?;
+        Some(index.complete_path(document, prefix, context))
     }
 }
 
@@ -399,6 +416,14 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("src/views")).unwrap();
         let backend = DesktopWorkspace::open(root.path(), state.path().into()).unwrap();
+        let suggest = || {
+            backend.complete_path(
+                Path::new("src/app.ts"),
+                "./views/download/d",
+                PathContext::TypeScriptImport,
+            )
+        };
+        assert!(suggest().is_none());
         let mut watch = backend.watch_tree().unwrap();
         let mut next = || {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -411,6 +436,7 @@ mod tests {
             }
         };
         assert!(next().changed_parents.is_none());
+        assert_eq!(suggest(), Some(Vec::new()));
 
         let views = Path::new("src/views");
         let component = views.join("download");
@@ -440,6 +466,25 @@ mod tests {
         } else {
             assert_eq!(quick_open, [css, ts]);
         }
+        assert_eq!(
+            suggest().unwrap(),
+            [PathSuggestion {
+                insert: "./views/download/download".into(),
+                is_directory: false,
+            }]
+        );
+        let another_workspace = tempfile::tempdir().unwrap();
+        let reopened =
+            DesktopWorkspace::open(another_workspace.path(), state.path().into()).unwrap();
+        assert!(
+            reopened
+                .complete_path(
+                    Path::new("src/app.ts"),
+                    "./views/",
+                    PathContext::TypeScriptImport
+                )
+                .is_none()
+        );
     }
 
     #[test]
