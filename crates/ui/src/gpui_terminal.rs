@@ -713,6 +713,10 @@ impl Render for TerminalPanelView {
             .child(if has_sessions {
                 div()
                     .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
                     .size_full()
                     .overflow_hidden()
                     .cursor(CursorStyle::IBeam)
@@ -769,10 +773,8 @@ impl Element for TerminalCanvas {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        style.size.width = px(0.0).into();
-        style.size.height = px(0.0).into();
-        style.flex_grow = 1.0;
-        style.flex_shrink = 1.0;
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = gpui::relative(1.0).into();
         let id = window.request_layout(style, [], cx);
         (id, ())
     }
@@ -963,11 +965,12 @@ impl Element for TerminalCanvas {
             });
         }
 
-        if max_scroll > 0 {
+        let h = f32::from(bounds.size.height);
+        let w = f32::from(bounds.size.width);
+        if max_scroll > 0 && h >= 4.0 && w >= 10.0 {
             let track_x = bounds.right() - px(8.0);
-            let h = f32::from(bounds.size.height).max(1.0);
             let total = (visible_rows.len() + max_scroll).max(1) as f32;
-            let thumb_h = ((visible_rows.len() as f32 / total) * h).clamp(20.0, h);
+            let thumb_h = ((visible_rows.len() as f32 / total) * h).clamp(20.0_f32.min(h), h);
             let ratio = 1.0 - (scroll_offset as f32 / max_scroll as f32);
             let thumb_y = bounds.top() + px(ratio * (h - thumb_h));
             quads.push(fill(
@@ -1099,5 +1102,320 @@ mod tests {
         assert_eq!(map_named_terminal_key("f1"), None);
         assert_eq!(byte_to_col(&[0, 3, 3, 4], 3), 1);
         assert_eq!(single_char_from_key("c", Some("c")), Some('c'));
+    }
+
+    #[test]
+    fn gpui_terminal_renders_scrollback_and_handles_heights_and_resize() {
+        use gpui::{Application, WindowBounds, WindowOptions};
+        use nexo_contracts::terminal::{
+            TerminalAttributes, TerminalCell, TerminalColor, TerminalCursor, TerminalError,
+            TerminalEvent, TerminalFrame, TerminalInput, TerminalOpen, TerminalRow,
+            TerminalViewport,
+        };
+        use std::sync::{
+            Mutex,
+            mpsc::{self, Receiver, SyncSender},
+        };
+
+        struct MockUiTerminalService {
+            tx: SyncSender<TerminalEvent>,
+            rx: Mutex<Option<Receiver<TerminalEvent>>>,
+            resizes: Mutex<Vec<(TerminalId, TerminalSize)>>,
+            snapshots: Mutex<Vec<(TerminalId, TerminalViewport, u64)>>,
+            closed: Mutex<Vec<TerminalId>>,
+            next_id: Mutex<u64>,
+        }
+
+        impl MockUiTerminalService {
+            fn new() -> Arc<Self> {
+                let (tx, rx) = mpsc::sync_channel(32);
+                Arc::new(Self {
+                    tx,
+                    rx: Mutex::new(Some(rx)),
+                    resizes: Mutex::new(Vec::new()),
+                    snapshots: Mutex::new(Vec::new()),
+                    closed: Mutex::new(Vec::new()),
+                    next_id: Mutex::new(1),
+                })
+            }
+
+            fn push_snapshot(&self, id: TerminalId, req_id: u64, size: TerminalSize) {
+                let make_row = |row_id: u64, text: &str| TerminalRow {
+                    id: row_id,
+                    cells: text
+                        .chars()
+                        .map(|ch| TerminalCell {
+                            text: ch.to_string(),
+                            width: 1,
+                            foreground: TerminalColor::Default,
+                            background: TerminalColor::Default,
+                            attributes: TerminalAttributes::default(),
+                        })
+                        .collect(),
+                    wraps_to_next: false,
+                };
+                let _ = self.tx.try_send(TerminalEvent::Snapshot {
+                    id,
+                    request_id: req_id,
+                    frame: TerminalFrame {
+                        revision: 2,
+                        size,
+                        oldest_history_row: Some(1),
+                        cursor: Some(TerminalCursor {
+                            row: 1,
+                            column: 4,
+                            visible: true,
+                        }),
+                        rows: vec![
+                            make_row(41, "Windows PowerShell"),
+                            make_row(42, "PS C:\\repo> "),
+                        ],
+                    },
+                });
+            }
+        }
+
+        impl TerminalService for MockUiTerminalService {
+            fn take_events(&self) -> Option<Receiver<TerminalEvent>> {
+                self.rx.lock().unwrap().take()
+            }
+
+            fn open(&self, _request: TerminalOpen) -> Result<TerminalId, TerminalError> {
+                let mut next = self.next_id.lock().unwrap();
+                let id = TerminalId(*next);
+                *next += 1;
+                Ok(id)
+            }
+
+            fn input(&self, _id: TerminalId, _input: TerminalInput) -> Result<(), TerminalError> {
+                Ok(())
+            }
+
+            fn resize(&self, id: TerminalId, size: TerminalSize) -> Result<(), TerminalError> {
+                self.resizes.lock().unwrap().push((id, size));
+                Ok(())
+            }
+
+            fn snapshot(
+                &self,
+                id: TerminalId,
+                viewport: TerminalViewport,
+                request_id: u64,
+            ) -> Result<(), TerminalError> {
+                self.snapshots
+                    .lock()
+                    .unwrap()
+                    .push((id, viewport, request_id));
+                Ok(())
+            }
+
+            fn state(&self, _id: TerminalId) -> Result<TerminalState, TerminalError> {
+                Ok(TerminalState::Running)
+            }
+
+            fn close(&self, id: TerminalId) -> Result<(), TerminalError> {
+                self.closed.lock().unwrap().push(id);
+                Ok(())
+            }
+
+            fn shutdown(&self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+        }
+
+        struct BottomContainer {
+            panel: Entity<TerminalPanelView>,
+            panel_height: f32,
+            panel_visible: bool,
+        }
+
+        impl Render for BottomContainer {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if !self.panel_visible {
+                    return div().w(px(1000.0)).h(px(600.0)).into_any_element();
+                }
+                div()
+                    .w(px(1000.0))
+                    .h(px(self.panel_height))
+                    .flex()
+                    .flex_col()
+                    .child(div().h(px(32.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(self.panel.clone()),
+                    )
+                    .into_any_element()
+            }
+        }
+
+        let service = MockUiTerminalService::new();
+        let panic_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let panic_capture = panic_slot.clone();
+        let svc_for_app = service.clone();
+
+        Application::new().run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            let container_slot: Arc<Mutex<Option<Entity<BottomContainer>>>> =
+                Arc::new(Mutex::new(None));
+            let container_capture = container_slot.clone();
+            let panel_slot: Arc<Mutex<Option<Entity<TerminalPanelView>>>> =
+                Arc::new(Mutex::new(None));
+            let panel_capture = panel_slot.clone();
+
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |_win, cx| {
+                        let fh = cx.focus_handle();
+                        let panel = cx.new(|_| {
+                            TerminalPanelView::new(
+                                Some(svc_for_app.clone()),
+                                Some(PathBuf::from("C:\\repo")),
+                                ThemeId::Obsidian,
+                                Theme::builtin(ThemeId::Obsidian),
+                                fh,
+                            )
+                        });
+                        *panel_capture.lock().unwrap() = Some(panel.clone());
+                        let root = cx.new(|_| BottomContainer {
+                            panel,
+                            panel_height: 240.0,
+                            panel_visible: true,
+                        });
+                        *container_capture.lock().unwrap() = Some(root.clone());
+                        root
+                    },
+                )
+                .expect("open terminal test window");
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let container = container_slot.lock().unwrap().take().unwrap();
+                let panel = panel_slot.lock().unwrap().take().unwrap();
+                cx.update_window(window.into(), |_, window, cx| {
+                    // 1. Open PowerShell session and deliver prompt + scrollback.
+                    panel.update(cx, |view, cx| {
+                        view.open_shell(TerminalShell::PowerShell, cx);
+                    });
+                    let id = panel.read(cx).manager.active_session_id().unwrap();
+                    let req = service.snapshots.lock().unwrap().last().unwrap().2;
+                    service.push_snapshot(
+                        id,
+                        req,
+                        TerminalSize {
+                            rows: 24,
+                            columns: 80,
+                        },
+                    );
+                    panel.update(cx, |view, _| {
+                        assert!(view.manager.poll_and_refresh());
+                    });
+
+                    // Draw at normal bottom-panel height (240px) — previously panicked with min=20.0, max=1.0!
+                    let _ = window.draw(cx);
+
+                    // Verify canvas resized PTY away from 0x0 and rendered non-zero layout + prompt text.
+                    let vp_normal = panel.read(cx).manager.viewport_size();
+                    assert!(
+                        vp_normal.rows >= 6 && vp_normal.columns >= 60,
+                        "got {vp_normal:?}"
+                    );
+                    assert!(!service.resizes.lock().unwrap().is_empty());
+                    let last_layout = panel.read(cx).last_layout.as_ref().expect("layout painted");
+                    assert_eq!(last_layout.rows.len(), 2);
+                    assert!(f32::from(last_layout.rows[1].shaped.width) > 0.0);
+
+                    // 2. Test extreme collapsed container & exact canvas heights 0, 1, 19, 20 px with active scrollback offset.
+                    panel.update(cx, |view, _| {
+                        view.manager.scroll_lines(5);
+                    });
+                    for h in [
+                        0.0_f32,
+                        1.0,
+                        19.0,
+                        20.0,
+                        32.0 + 0.0,
+                        32.0 + 30.0 + 1.0,
+                        32.0 + 30.0 + 19.0,
+                        32.0 + 30.0 + 20.0,
+                    ] {
+                        container.update(cx, |root, _| {
+                            root.panel_height = h;
+                        });
+                        let _ = window.draw(cx);
+                    }
+                    panel.update(cx, |view, _| {
+                        view.manager.scroll_to_bottom();
+                    });
+
+                    // 3. Maximize (540px) and restore (240px), checking viewport resize tracks container.
+                    container.update(cx, |root, _| {
+                        root.panel_height = 540.0;
+                    });
+                    panel.update(cx, |view, cx| {
+                        view.set_maximized(true, cx);
+                    });
+                    let _ = window.draw(cx);
+                    let vp_max = panel.read(cx).manager.viewport_size();
+                    assert!(
+                        vp_max.rows > vp_normal.rows,
+                        "max {vp_max:?} > normal {vp_normal:?}"
+                    );
+
+                    container.update(cx, |root, _| {
+                        root.panel_height = 240.0;
+                    });
+                    panel.update(cx, |view, cx| {
+                        view.set_maximized(false, cx);
+                    });
+                    let _ = window.draw(cx);
+                    assert_eq!(panel.read(cx).manager.viewport_size(), vp_normal);
+
+                    // 4. Hide and restore panel, open second tab (CMD), close sessions cleanly.
+                    container.update(cx, |root, _| {
+                        root.panel_visible = false;
+                    });
+                    let _ = window.draw(cx);
+                    container.update(cx, |root, _| {
+                        root.panel_visible = true;
+                    });
+                    panel.update(cx, |view, cx| {
+                        view.open_shell(TerminalShell::Cmd, cx);
+                    });
+                    let _ = window.draw(cx);
+                    assert_eq!(panel.read(cx).manager.session_count(), 2);
+
+                    let id2 = panel.read(cx).manager.active_session_id().unwrap();
+                    panel.update(cx, |view, cx| {
+                        view.close_tab(id, cx);
+                        view.close_tab(id2, cx);
+                    });
+                    let _ = window.draw(cx);
+                    assert_eq!(panel.read(cx).manager.session_count(), 0);
+                })
+                .unwrap();
+            }));
+
+            if let Err(err) = res {
+                let msg = err
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "panic inside gpui terminal test".to_owned());
+                *panic_capture.lock().unwrap() = Some(msg);
+            }
+            cx.quit();
+        });
+
+        if let Some(msg) = panic_slot.lock().unwrap().take() {
+            panic!("{msg}");
+        }
     }
 }
