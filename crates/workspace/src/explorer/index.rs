@@ -5,7 +5,7 @@ use super::{
     validate_name,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -35,6 +35,7 @@ impl From<Error> for ScanError {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileIndex {
     files: BTreeMap<PathBuf, Stamp>,
+    directories: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +63,9 @@ impl FileIndex {
     }
     pub fn version(&self, path: &Path) -> Option<&Stamp> {
         self.files.get(path)
+    }
+    pub fn directories(&self) -> &BTreeSet<PathBuf> {
+        &self.directories
     }
 
     // Count all aliases, including unchanged paths. Never infer a move from
@@ -190,6 +194,7 @@ impl Scan<'_> {
                     }
                     let child = Dir::from_std_file(child.into_std());
                     self.visit(&child, &path, depth + 1)?;
+                    self.index.directories.insert(path);
                 }
             }
         }

@@ -13,7 +13,7 @@ use nexo_settings::recent::RecentWorkspaces;
 use nexo_settings::{Preferences, Session, State};
 use nexo_ui::explorer::{
     OpenedWorkspaceFile, SaveFailure, SaveOutcome, WorkspaceBackend, WorkspaceEntry,
-    WorkspaceEntryKind, next_workspace_id,
+    WorkspaceEntryKind, WorkspaceTreeUpdate, WorkspaceTreeWatch, next_workspace_id,
 };
 use nexo_ui::search::{
     GlobalSearchError, GlobalSearchHit, GlobalSearchRequest, GlobalSearchSummary,
@@ -24,7 +24,7 @@ use nexo_workspace::{EntryKind, WorkspaceFiles, is_explorer_recovery_name};
 
 pub struct DesktopWorkspace {
     id: WorkspaceId,
-    files: WorkspaceFiles,
+    files: std::sync::Arc<WorkspaceFiles>,
     name: String,
     state_path: PathBuf,
 }
@@ -72,7 +72,7 @@ impl DesktopWorkspace {
             .into_owned();
         Ok(Self {
             id: next_workspace_id(),
-            files,
+            files: std::sync::Arc::new(files),
             name,
             state_path,
         })
@@ -195,6 +195,58 @@ impl WorkspaceBackend for DesktopWorkspace {
 
     fn search_backend(&self) -> Option<&dyn WorkspaceSearchBackend> {
         Some(self)
+    }
+
+    fn watch_tree(&self) -> Option<WorkspaceTreeWatch> {
+        use nexo_workspace::index::FileIndex;
+        use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+        let watcher = self.files.watch_files(Duration::from_millis(400)).ok()?;
+        let mut previous: Option<Arc<FileIndex>> = None;
+        Some(Box::new(move || {
+            let next = watcher.updates().try_recv().ok()?.ok()?;
+            let mut files_changed = true;
+            let changed_parents = previous.as_ref().map(|old| {
+                let mut parents = BTreeSet::new();
+                let mut record = |path: &Path| {
+                    if let Some(parent) = path.parent()
+                        && (parent.as_os_str().is_empty() || next.directories().contains(parent))
+                    {
+                        parents.insert(parent.to_owned());
+                    }
+                };
+                files_changed = !old.paths().eq(next.paths());
+                if files_changed {
+                    for path in old.paths().filter(|p| next.version(p).is_none()) {
+                        record(path);
+                    }
+                    for path in next.paths().filter(|p| old.version(p).is_none()) {
+                        record(path);
+                    }
+                }
+                for path in old.directories().symmetric_difference(next.directories()) {
+                    record(path);
+                }
+                parents
+            });
+            let quick_open_files = files_changed.then(|| {
+                next.paths()
+                    .filter(|p| p.to_str().is_some())
+                    .take(4096)
+                    .map(Path::to_owned)
+                    .collect()
+            });
+            previous = Some(next);
+            if quick_open_files.is_none()
+                && changed_parents.as_ref().is_some_and(BTreeSet::is_empty)
+            {
+                return None;
+            }
+            Some(WorkspaceTreeUpdate {
+                changed_parents,
+                quick_open_files,
+            })
+        }))
     }
 }
 
@@ -336,6 +388,60 @@ impl ExplorerMutations for DesktopWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_watch_reports_external_empty_folder_and_generated_file() {
+        use std::{
+            fs, thread,
+            time::{Duration, Instant},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src/views")).unwrap();
+        let backend = DesktopWorkspace::open(root.path(), state.path().into()).unwrap();
+        let mut watch = backend.watch_tree().unwrap();
+        let mut next = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(update) = watch() {
+                    return update;
+                }
+                assert!(Instant::now() < deadline, "missing workspace update");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert!(next().changed_parents.is_none());
+
+        let views = Path::new("src/views");
+        let component = views.join("download");
+        fs::create_dir(root.path().join(&component)).unwrap();
+        let folder = next();
+        assert_eq!(
+            folder
+                .changed_parents
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [views]
+        );
+        assert!(folder.quick_open_files.is_none());
+
+        let css = component.join("download.css");
+        let ts = component.join("download.ts");
+        fs::write(root.path().join(&css), ".download {}").unwrap();
+        fs::write(root.path().join(&ts), "export class Download {}").unwrap();
+        let files = next();
+        assert!(files.changed_parents.unwrap().contains(&component));
+        let quick_open = files.quick_open_files.unwrap();
+        if !quick_open.contains(&ts) {
+            // Enumeration can observe the first write before the second.
+            assert_eq!(quick_open, [css.clone()]);
+            assert_eq!(next().quick_open_files.unwrap(), [css, ts]);
+        } else {
+            assert_eq!(quick_open, [css, ts]);
+        }
+    }
+
     #[test]
     fn desktop_regex_keeps_the_matched_snapshot_through_preview() {
         use nexo_contracts::Revision;

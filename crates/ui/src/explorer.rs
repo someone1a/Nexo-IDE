@@ -73,6 +73,14 @@ pub struct SaveFailure {
 }
 
 /// Core workspace storage boundary matching `nexo_workspace::WorkspaceFiles`.
+pub struct WorkspaceTreeUpdate {
+    /// None on the first scan, when previously loaded directories need reconciliation.
+    pub changed_parents: Option<std::collections::BTreeSet<PathBuf>>,
+    pub quick_open_files: Option<Vec<PathBuf>>,
+}
+
+pub type WorkspaceTreeWatch = Box<dyn FnMut() -> Option<WorkspaceTreeUpdate> + Send>;
+
 pub trait WorkspaceBackend: Send + Sync {
     /// Returns a unique identity for this opened workspace instance so async UI
     /// operations discard stale responses after switching folders.
@@ -97,6 +105,11 @@ pub trait WorkspaceBackend: Send + Sync {
 
     /// Optional C-021 global search backend (regex + workspace-confined disk traversal).
     fn search_backend(&self) -> Option<&dyn crate::search::WorkspaceSearchBackend> {
+        None
+    }
+
+    /// Start and poll on a background worker. Drop cancels observation.
+    fn watch_tree(&self) -> Option<WorkspaceTreeWatch> {
         None
     }
 }

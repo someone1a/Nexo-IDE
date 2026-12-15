@@ -23,8 +23,8 @@ use nexo_contracts::{Revision, WorkspaceId};
 use crate::assets::{NexoAssets, icon_for_filename};
 use crate::explorer::{
     ExplorerState, InMemoryWorkspaceBackend, OpenedWorkspaceFile, WorkspaceBackend,
-    WorkspaceEntryKind, collect_workspace_file_paths, fetch_directory_snapshot,
-    normalize_rel_display, path_is_inside_recovery,
+    WorkspaceEntryKind, WorkspaceTreeUpdate, collect_workspace_file_paths,
+    fetch_directory_snapshot, normalize_rel_display, path_is_inside_recovery,
 };
 use crate::explorer_mutations_ui::{
     ActiveExplorerMutation, ExplorerDialogKind, ExplorerDialogState,
@@ -1015,6 +1015,7 @@ pub struct NexoShellView {
     explorer: ExplorerState,
     quick_open_files: Vec<PathBuf>,
     quick_open_seq: u64,
+    workspace_watch: Option<gpui::Task<()>>,
     palette: PaletteState,
     switch_prompt: Option<WorkspaceSwitchPrompt>,
     exit_coord: ExitCoordinator,
@@ -1195,6 +1196,7 @@ impl NexoShellView {
             explorer,
             quick_open_files: Vec::new(),
             quick_open_seq: 0,
+            workspace_watch: None,
             palette: PaletteState::default(),
             switch_prompt: None,
             exit_coord: ExitCoordinator::new(),
@@ -1228,6 +1230,7 @@ impl NexoShellView {
         };
 
         if view.backend.is_some() {
+            view.start_workspace_watch(cx);
             view.apply_restored_state(&config.initial_state, false, cx);
             view.refresh_explorer_dir(PathBuf::new(), cx);
             view.refresh_quick_open_index(cx);
@@ -1770,6 +1773,66 @@ impl NexoShellView {
             });
         })
         .detach();
+    }
+
+    fn start_workspace_watch(&mut self, cx: &mut Context<Self>) {
+        self.workspace_watch = None;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let identity = (backend.workspace_id(), self.workspace_epoch);
+        let start = cx.background_spawn(async move { backend.watch_tree() });
+        self.workspace_watch = Some(cx.spawn(async move |this, cx| {
+            let Some(mut watch) = start.await else { return };
+            loop {
+                let (returned, update) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let update = watch();
+                        (watch, update)
+                    })
+                    .await;
+                watch = returned;
+                if let Some(update) = update
+                    && !this
+                        .update(cx, |view, cx| {
+                            if !view.is_workspace_current(identity) {
+                                return false;
+                            }
+                            view.apply_workspace_tree_update(update, cx);
+                            true
+                        })
+                        .unwrap_or(false)
+                {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+            }
+        }));
+    }
+
+    fn apply_workspace_tree_update(&mut self, update: WorkspaceTreeUpdate, cx: &mut Context<Self>) {
+        let mut dirs = self.explorer.loaded_dirs();
+        if !self.explorer.has_loaded_dir(Path::new("")) {
+            dirs.push(PathBuf::new());
+        }
+        for dir in dirs {
+            if (dir.as_os_str().is_empty() || self.explorer.is_expanded(&dir))
+                && update
+                    .changed_parents
+                    .as_ref()
+                    .is_none_or(|parents| parents.contains(&dir))
+            {
+                self.refresh_explorer_dir(dir, cx);
+            }
+        }
+        if let Some(files) = update.quick_open_files {
+            self.quick_open_seq += 1;
+            self.quick_open_files = files;
+            cx.notify();
+        }
     }
 
     fn refresh_quick_open_index(&mut self, cx: &mut Context<Self>) {
@@ -2536,6 +2599,7 @@ impl NexoShellView {
         }
         self.refresh_explorer_dir(PathBuf::new(), cx);
         self.refresh_quick_open_index(cx);
+        self.start_workspace_watch(cx);
         log::info!(
             target: "nexo_shell",
             "workspace_switched id={} epoch={} name={}",
@@ -9820,6 +9884,87 @@ mod tests {
                 "/* latte */\n".to_string(),
                 true
             ))
+        );
+    }
+
+    #[test]
+    fn gpui_workspace_update_keeps_expansion_and_selection() {
+        let backend = Arc::new(InMemoryWorkspaceBackend::empty("watch"));
+        backend.insert_file("src/keep.ts", "keep");
+        let observed = Arc::new(Mutex::new(None));
+        let output = observed.clone();
+        Application::new().with_assets(NexoAssets).run(move |cx| {
+            bind_shell_keys(cx);
+            let mut config = ShellLaunchConfig::production(ShellOptions::default());
+            config.initial_backend = Some(backend.clone());
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        cx.new(|cx| NexoShellView::new_with_config(config, window, cx))
+                    },
+                )
+                .unwrap();
+            window
+                .update(cx, |view, _, cx| {
+                    for dir in [Path::new(""), Path::new("src")] {
+                        let (entries, recovery) =
+                            fetch_directory_snapshot(backend.as_ref(), dir).unwrap();
+                        view.explorer
+                            .apply_directory_listing(dir, entries, recovery);
+                    }
+                    view.explorer.expand_dir(Path::new("src"));
+                    view.explorer.selected_path = Some("src/keep.ts".into());
+                    backend.insert_file("src/download/index.ts", "new");
+                    view.apply_workspace_tree_update(
+                        WorkspaceTreeUpdate {
+                            changed_parents: Some([PathBuf::from("src")].into()),
+                            quick_open_files: Some(vec![
+                                "src/download/index.ts".into(),
+                                "src/keep.ts".into(),
+                            ]),
+                        },
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.spawn(async move |cx| {
+                for _ in 0..100 {
+                    let found = window
+                        .update(cx, |view, _, _| {
+                            view.explorer
+                                .visible_rows
+                                .iter()
+                                .any(|row| row.relative_path == Path::new("src/download"))
+                                .then(|| {
+                                    (
+                                        view.explorer.is_expanded(Path::new("src")),
+                                        view.explorer.selected_path.clone(),
+                                        view.quick_open_files
+                                            .contains(&PathBuf::from("src/download/index.ts")),
+                                    )
+                                })
+                        })
+                        .unwrap();
+                    if let Some(found) = found {
+                        *output.lock().unwrap() = Some(found);
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                cx.update(|cx| cx.quit()).ok();
+            })
+            .detach();
+        });
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some((true, Some("src/keep.ts".into()), true))
         );
     }
 
