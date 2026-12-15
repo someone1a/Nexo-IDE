@@ -766,7 +766,11 @@ impl Element for EditorCanvas {
                     .shape_line(num_label, px(12.0), &[gutter_run], None);
 
             let display = SharedString::from(line_text.to_string());
-            let line_captures = view.syntax.captures_for_line(current_rev, &span.content);
+            let line_captures = if marked.is_some() && view.model.has_provisional_composition() {
+                &[][..]
+            } else {
+                view.syntax.captures_for_line(current_rev, &span.content)
+            };
             let content_runs = resolve_line_color_runs(
                 span.content.clone(),
                 line_captures,
@@ -829,7 +833,8 @@ impl Element for EditorCanvas {
         if total_lines > visible.len() {
             let track_x = bounds.right() - px(8.0);
             let h = f32::from(bounds.size.height).max(1.0);
-            let thumb_h = ((visible.len() as f32 / total_lines as f32) * h).clamp(24.0, h);
+            let thumb_h =
+                ((visible.len() as f32 / total_lines as f32) * h).clamp(24.0_f32.min(h), h);
             let max_top = total_lines.saturating_sub(1).max(1) as f32;
             let thumb_y =
                 bounds.top() + px((view.model.scroll_top_line as f32 / max_top) * (h - thumb_h));
@@ -945,5 +950,384 @@ impl Render for EditorView {
             .child(EditorCanvas {
                 editor: cx.entity(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        App, Application, Entity, EntityInputHandler, Keystroke, Modifiers, Window, WindowBounds,
+        WindowOptions, px, size,
+    };
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    fn run_in_gpui_editor_window(
+        test_fn: impl FnOnce(&mut Entity<EditorView>, &mut Window, &mut App) + 'static,
+    ) {
+        let panic_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let panic_capture = panic_slot.clone();
+        let test_fn = Mutex::new(Some(test_fn));
+
+        Application::new().run(move |cx| {
+            bind_editor_keys(cx);
+            let bounds = gpui::Bounds::centered(None, size(px(800.0), px(500.0)), cx);
+            let editor_slot: Arc<Mutex<Option<Entity<EditorView>>>> = Arc::new(Mutex::new(None));
+            let editor_capture = editor_slot.clone();
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |_win, cx| {
+                        let fh = cx.focus_handle();
+                        let ed = cx.new(|_cx| {
+                            EditorView::new("", Theme::builtin(crate::theme::ThemeId::Obsidian), fh)
+                        });
+                        *editor_capture.lock().unwrap() = Some(ed.clone());
+                        ed
+                    },
+                )
+                .expect("open offscreen test window");
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut editor = editor_slot.lock().unwrap().take().unwrap();
+                cx.update_window(window.into(), |_, window, cx| {
+                    let fh = editor.read(cx).focus_handle.clone();
+                    window.focus(&fh);
+                    // First draw registers ElementInputHandler for EditorView on the window.
+                    let _ = window.draw(cx);
+                    if let Some(f) = test_fn.lock().unwrap().take() {
+                        f(&mut editor, window, cx);
+                    }
+                })
+                .unwrap();
+            }));
+            if let Err(err) = res {
+                let msg = err
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "panic inside gpui window test".to_owned());
+                *panic_capture.lock().unwrap() = Some(msg);
+            }
+            cx.quit();
+        });
+
+        if let Some(msg) = panic_slot.lock().unwrap().take() {
+            panic!("{msg}");
+        }
+    }
+
+    fn type_chars_via_gpui(
+        editor: &Entity<EditorView>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for ch in text.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            editor.update(cx, |view, cx| {
+                view.replace_text_in_range(None, s, window, cx);
+            });
+        }
+    }
+
+    #[test]
+    fn gpui_keyboard_matrix_us_es_la_and_es_es() {
+        run_in_gpui_editor_window(|editor, window, cx| {
+            // Row 1: Pairs (), {}, [], "" in empty HTML, prefixed HTML, and TypeScript + Ctrl+Z + lexical guards.
+            for (path, initial, cursor_at) in [
+                ("empty.html", "", 0usize),
+                (
+                    "prefix.html",
+                    "<main>hola</main>\n",
+                    "<main>hola</main>\n".len(),
+                ),
+                ("main.ts", "const x = 1;\n", "const x = 1;\n".len()),
+            ] {
+                editor.update(cx, |view, _| {
+                    view.set_document_path(Some(Path::new(path)));
+                });
+                for (open, pair) in [("(", "()"), ("{", "{}"), ("[", "[]"), ("\"", "\"\"")] {
+                    editor.update(cx, |view, _| {
+                        view.model = EditorModel::from_text(initial);
+                        view.model.set_cursor_byte(cursor_at, false);
+                    });
+                    type_chars_via_gpui(editor, open, window, cx);
+                    assert_eq!(
+                        editor.read(cx).model.text(),
+                        format!("{initial}{pair}"),
+                        "{path} pair {pair}"
+                    );
+                    assert_eq!(editor.read(cx).model.cursor_byte(), cursor_at + 1);
+                    assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+                    assert_eq!(editor.read(cx).model.text(), initial);
+                }
+            }
+            // Single quote in HTML prose and '(' before alphanumeric stay literal.
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("empty.html")));
+                view.model = EditorModel::from_text("don");
+                view.model.set_cursor_byte(3, false);
+            });
+            type_chars_via_gpui(editor, "'t ", window, cx);
+            assert_eq!(editor.read(cx).model.text(), "don't ");
+            editor.update(cx, |view, _| {
+                view.model = EditorModel::from_text("foo");
+                view.model.set_cursor_byte(0, false);
+            });
+            type_chars_via_gpui(editor, "(", window, cx);
+            assert_eq!(editor.read(cx).model.text(), "(foo");
+
+            // Row 2: Tags div, span, section, button, app-card in empty HTML & app.html, Enter, tab switch, no duplicate close.
+            for path in ["empty.html", "src/app/app.html"] {
+                editor.update(cx, |view, _| {
+                    view.set_document_path(Some(Path::new(path)));
+                });
+                for tag in ["div", "span", "section", "button", "app-card"] {
+                    editor.update(cx, |view, _| {
+                        view.model = EditorModel::from_text("");
+                    });
+                    type_chars_via_gpui(editor, &format!("<{tag}>"), window, cx);
+                    assert_eq!(editor.read(cx).model.text(), format!("<{tag}></{tag}>"));
+                    assert_eq!(
+                        editor.read(cx).model.cursor_byte(),
+                        format!("<{tag}>").len()
+                    );
+                }
+            }
+            // Enter between <div>|</div> expands with 4-space indent.
+            editor.update(cx, |view, _| {
+                view.model = EditorModel::from_text("");
+            });
+            type_chars_via_gpui(editor, "<div>", window, cx);
+            assert!(window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "<div>\n    \n</div>");
+            assert_eq!(editor.read(cx).model.cursor_byte(), "<div>\n    ".len());
+
+            // Tab switch to prefix.html and non-duplication when closing tag already exists.
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("prefix.html")));
+                view.model = EditorModel::from_text("<main>hola</main>\n<div</div>");
+                view.model
+                    .set_cursor_byte("<main>hola</main>\n<div".len(), false);
+            });
+            type_chars_via_gpui(editor, ">", window, cx);
+            assert_eq!(
+                editor.read(cx).model.text(),
+                "<main>hola</main>\n<div></div>"
+            );
+
+            // Row 3: Normal & AltGr delimiter keys across en-US, es-LA, and es-ES.
+            for (layout, keystroke, expected) in [
+                (
+                    "en-US {",
+                    Keystroke {
+                        modifiers: Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                        key: "{".into(),
+                        key_char: Some("{".into()),
+                    },
+                    "{}",
+                ),
+                (
+                    "es-LA {",
+                    Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: "{".into(),
+                        key_char: Some("{".into()),
+                    },
+                    "{}",
+                ),
+                (
+                    "es-ES AltGr+{",
+                    Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: "{".into(),
+                        key_char: Some("{".into()),
+                    },
+                    "{}",
+                ),
+                (
+                    "es-ES AltGr+[",
+                    Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: "[".into(),
+                        key_char: Some("[".into()),
+                    },
+                    "[]",
+                ),
+                (
+                    "es-LA AltGr+Q (@ with Ctrl+Alt)",
+                    Keystroke {
+                        modifiers: Modifiers {
+                            control: true,
+                            alt: true,
+                            ..Default::default()
+                        },
+                        key: "q".into(),
+                        key_char: Some("@".into()),
+                    },
+                    "@",
+                ),
+                (
+                    "es-LA AltGr+' (\\ with Ctrl+Alt)",
+                    Keystroke {
+                        modifiers: Modifiers {
+                            control: true,
+                            alt: true,
+                            ..Default::default()
+                        },
+                        key: "'".into(),
+                        key_char: Some("\\".into()),
+                    },
+                    "\\",
+                ),
+                (
+                    "es-ES AltGr+2 (@)",
+                    Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: "@".into(),
+                        key_char: Some("@".into()),
+                    },
+                    "@",
+                ),
+            ] {
+                editor.update(cx, |view, _| {
+                    view.set_document_path(Some(Path::new("main.ts")));
+                    view.model = EditorModel::from_text("");
+                });
+                let handled = window.dispatch_keystroke(keystroke, cx);
+                assert!(handled, "keystroke for {layout} must be handled");
+                assert_eq!(editor.read(cx).model.text(), expected, "layout {layout}");
+                assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+                assert_eq!(editor.read(cx).model.text(), "", "undo after {layout}");
+            }
+
+            // Row 4: Dead keys ('´' + 'a' -> 'á', '´' + space -> '´', '´' + '"' inside attribute) + single-step Ctrl+Z.
+            editor.update(cx, |view, cx| {
+                view.set_document_path(Some(Path::new("empty.html")));
+                view.model = EditorModel::from_text("");
+                view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                assert!(view.marked_text_range(window, cx).is_some());
+                view.replace_text_in_range(None, "á", window, cx);
+                assert!(view.marked_text_range(window, cx).is_none());
+                assert_eq!(view.model.text(), "á");
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+            assert_eq!(
+                editor.read(cx).model.text(),
+                "",
+                "Ctrl+Z after dead-key composition must undo 'á' in one action"
+            );
+
+            // Dead key + space inserts literal '´' once and undoes in one action.
+            editor.update(cx, |view, cx| {
+                view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                view.replace_text_in_range(None, "´", window, cx);
+                assert!(view.marked_text_range(window, cx).is_none());
+                assert_eq!(view.model.text(), "´");
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "");
+
+            // Dead key + '"' inside an HTML attribute (<div title="">) preserves quotes & cursor.
+            editor.update(cx, |view, cx| {
+                view.model = EditorModel::from_text("<div title=\"\"></div>");
+                view.model.set_cursor_byte("<div title=\"".len(), false);
+                view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                view.replace_text_in_range(None, "´", window, cx);
+                view.replace_text_in_range(None, "\"", window, cx);
+                assert_eq!(view.model.text(), "<div title=\"´\"></div>");
+                assert_eq!(view.model.cursor_byte(), "<div title=\"´\"".len());
+            });
+
+            // Row 5: Ctrl+/ across US and Spanish (Ctrl+Shift+7 -> key="/") in TS and HTML + literal '/'.
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("main.ts")));
+                view.model = EditorModel::from_text("const a = 1;\nconst b = 2;");
+                view.model.set_cursor_byte(0, false);
+                view.model
+                    .set_cursor_byte("const a = 1;\nconst b = 2;".len(), true);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-/").unwrap(), cx));
+            assert_eq!(
+                editor.read(cx).model.text(),
+                "// const a = 1;\n// const b = 2;"
+            );
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-/").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "const a = 1;\nconst b = 2;");
+
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("empty.html")));
+                view.model = EditorModel::from_text("<div>hola</div>");
+                view.model.set_cursor_byte(3, false);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-/").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "<!-- <div>hola</div> -->");
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-/").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "<div>hola</div>");
+
+            editor.update(cx, |view, _| {
+                view.model = EditorModel::from_text("");
+            });
+            type_chars_via_gpui(editor, "/", window, cx);
+            assert_eq!(editor.read(cx).model.text(), "/");
+
+            // Row 6: Paste literal '(' and '<div></div>' over selection without auto-close.
+            editor.update(cx, |view, cx| {
+                view.set_document_path(Some(Path::new("empty.html")));
+                view.model = EditorModel::from_text("ab");
+                view.model.set_cursor_byte(0, false);
+                view.model.set_cursor_byte(2, true);
+                cx.write_to_clipboard(ClipboardItem::new_string("(".to_owned()));
+            });
+            if cx.read_from_clipboard().is_some() {
+                assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-v").unwrap(), cx));
+                assert_eq!(editor.read(cx).model.text(), "(");
+            }
+            editor.update(cx, |view, cx| {
+                view.model = EditorModel::from_text("ab");
+                view.replace_text_in_range(Some(0..2), "(", window, cx);
+                assert_eq!(view.model.text(), "(");
+                view.model = EditorModel::from_text("ab");
+                view.replace_text_in_range(Some(0..2), "<div></div>", window, cx);
+                assert_eq!(view.model.text(), "<div></div>");
+            });
+
+            // Row 7: IME composition with emoji UTF-16 offsets, multi-char commit, cancel, and single-step Ctrl+Z.
+            editor.update(cx, |view, cx| {
+                view.model = EditorModel::from_text("a🚀b");
+                view.model.set_cursor_byte("a🚀".len(), false);
+                view.replace_and_mark_text_in_range(None, "漢", None, window, cx);
+                assert_eq!(view.marked_text_range(window, cx), Some(3..4));
+                assert_eq!(view.model.text(), "a🚀漢b");
+                view.replace_and_mark_text_in_range(None, "漢字", None, window, cx);
+                assert_eq!(view.marked_text_range(window, cx), Some(3..5));
+                view.replace_text_in_range(None, "漢字", window, cx);
+                assert!(view.marked_text_range(window, cx).is_none());
+                assert_eq!(view.model.text(), "a🚀漢字b");
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "a🚀b");
+
+            // Cancelling an IME composition restores pre-composition buffer cleanly.
+            editor.update(cx, |view, cx| {
+                view.model.set_cursor_byte("a🚀".len(), false);
+                view.replace_and_mark_text_in_range(None, "漢", None, window, cx);
+                assert_eq!(view.model.text(), "a🚀漢b");
+                view.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert!(view.marked_text_range(window, cx).is_none());
+                assert_eq!(view.model.text(), "a🚀b");
+            });
+        });
     }
 }

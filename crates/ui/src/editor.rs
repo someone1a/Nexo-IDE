@@ -60,6 +60,13 @@ pub struct LineSpan {
     pub full_end: usize,
 }
 
+#[derive(Clone, Debug)]
+struct ProvisionalComposition {
+    origin_anchor: usize,
+    origin_head: usize,
+    origin_range: Range<usize>,
+}
+
 pub struct EditorModel {
     history: EditHistory,
     snapshot: String,
@@ -68,6 +75,7 @@ pub struct EditorModel {
     anchor: usize,
     head: usize,
     marked_range: Option<Range<usize>>,
+    provisional: Option<ProvisionalComposition>,
     preferred_grapheme_col: Option<usize>,
     read_only: bool,
     track_syntax_changes: bool,
@@ -96,6 +104,7 @@ impl EditorModel {
             anchor: 0,
             head: 0,
             marked_range: None,
+            provisional: None,
             preferred_grapheme_col: None,
             read_only,
             track_syntax_changes: false,
@@ -228,14 +237,20 @@ impl EditorModel {
     }
 
     pub fn selection(&self) -> Selection {
-        self.history
-            .buffer()
-            .selection(self.anchor, self.head)
-            .expect("editor anchor/head must remain valid UTF-8 boundaries")
+        if self.provisional.is_some() {
+            DocumentBuffer::new(&self.snapshot)
+                .selection(self.anchor, self.head)
+                .expect("editor anchor/head must remain valid UTF-8 boundaries")
+        } else {
+            self.history
+                .buffer()
+                .selection(self.anchor, self.head)
+                .expect("editor anchor/head must remain valid UTF-8 boundaries")
+        }
     }
 
     pub fn selection_range(&self) -> Range<usize> {
-        self.selection().range().0
+        self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 
     pub fn cursor_byte(&self) -> usize {
@@ -250,10 +265,12 @@ impl EditorModel {
         self.marked_range.clone()
     }
 
+    pub fn has_provisional_composition(&self) -> bool {
+        self.provisional.is_some()
+    }
+
     pub fn cursor_position(&self) -> Position {
-        self.history
-            .buffer()
-            .position(self.head)
+        self.position_in_snapshot(self.head)
             .expect("head must be a valid position")
     }
 
@@ -487,6 +504,7 @@ impl EditorModel {
             return Err(ServiceError::UnsupportedContent);
         }
         if result.edits.is_empty() {
+            let _ = self.commit_provisional_if_active();
             self.marked_range = None;
             let next_anchor = self.snap_byte_to_boundary(result.next_anchor);
             let next_head = self.snap_byte_to_boundary(result.next_head);
@@ -496,6 +514,7 @@ impl EditorModel {
             return Ok(());
         }
 
+        self.commit_provisional_if_active()?;
         let expected = self.history.revision();
         if result.edits.len() == 1 {
             let only = &result.edits[0];
@@ -572,6 +591,10 @@ impl EditorModel {
         if self.read_only {
             return Ok(false);
         }
+        if self.provisional.is_some() {
+            self.cancel_provisional();
+            return Ok(true);
+        }
         let changed = self.history.undo()?;
         if changed {
             self.marked_range = None;
@@ -585,6 +608,9 @@ impl EditorModel {
     pub fn redo(&mut self) -> Result<bool, ServiceError> {
         if self.read_only {
             return Ok(false);
+        }
+        if self.provisional.is_some() {
+            self.cancel_provisional();
         }
         let changed = self.history.redo()?;
         if changed {
@@ -604,6 +630,18 @@ impl EditorModel {
         if self.read_only {
             return Err(ServiceError::UnsupportedContent);
         }
+        self.commit_provisional_if_active()?;
+        self.replace_range_bytes_committed(range, replacement)
+    }
+
+    fn replace_range_bytes_committed(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
         let expected = self.history.revision();
         let start = range.start;
         let edit = Edit {
@@ -612,6 +650,7 @@ impl EditorModel {
         };
         let next_rev = self.history.apply_transaction(expected, &[edit])?;
         self.marked_range = None;
+        self.provisional = None;
         self.sync_snapshot();
         self.record_syntax_edit(expected.0, next_rev.0, range, replacement);
         let next_pos = (start + replacement.len()).min(self.snapshot.len());
@@ -664,6 +703,7 @@ impl EditorModel {
     }
 
     pub fn unmark_text(&mut self) {
+        let _ = self.commit_provisional_if_active();
         self.marked_range = None;
     }
 
@@ -672,12 +712,33 @@ impl EditorModel {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
     ) -> Result<(), ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if let Some(prov) = self.provisional.take() {
+            if let Some(r) = range_utf16 {
+                let range = self.range_from_utf16(&r);
+                if Some(range.clone()) == self.marked_range {
+                    self.marked_range = None;
+                    self.sync_snapshot();
+                    return self.replace_range_bytes_committed(prov.origin_range, new_text);
+                }
+                self.provisional = Some(prov);
+                self.commit_provisional_if_active()?;
+                let committed_range = self.range_from_utf16(&r);
+                return self.replace_range_bytes_committed(committed_range, new_text);
+            }
+            self.marked_range = None;
+            self.sync_snapshot();
+            return self.replace_range_bytes_committed(prov.origin_range, new_text);
+        }
+
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selection_range());
-        self.replace_range_bytes(range, new_text)
+        self.replace_range_bytes_committed(range, new_text)
     }
 
     pub fn replace_and_mark_text_utf16(
@@ -689,18 +750,76 @@ impl EditorModel {
         if self.read_only {
             return Err(ServiceError::UnsupportedContent);
         }
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selection_range());
-        let start = range.start;
-        self.replace_range_bytes(range, new_text)?;
-        if !new_text.is_empty() {
-            self.marked_range = Some(start..start + new_text.len());
-        } else {
-            self.marked_range = None;
+        if let Some(r) = range_utf16 {
+            if let Some(prov) = self.provisional.take() {
+                let range = self.range_from_utf16(&r);
+                if Some(range.clone()) == self.marked_range {
+                    if new_text.is_empty() {
+                        self.provisional = Some(prov);
+                        self.cancel_provisional();
+                        return Ok(());
+                    }
+                    return self.apply_provisional_text(prov, new_text, new_selected_range_utf16);
+                }
+                self.provisional = Some(prov);
+                self.commit_provisional_if_active()?;
+            }
+            let range = self.range_from_utf16(&r);
+            if new_text.is_empty() {
+                if range.is_empty() {
+                    self.marked_range = None;
+                    return Ok(());
+                }
+                return self.replace_range_bytes_committed(range, "");
+            }
+            let prov = ProvisionalComposition {
+                origin_anchor: self.anchor,
+                origin_head: self.head,
+                origin_range: range,
+            };
+            return self.apply_provisional_text(prov, new_text, new_selected_range_utf16);
         }
+
+        if let Some(prov) = self.provisional.take() {
+            if new_text.is_empty() {
+                self.provisional = Some(prov);
+                self.cancel_provisional();
+                return Ok(());
+            }
+            return self.apply_provisional_text(prov, new_text, new_selected_range_utf16);
+        }
+
+        if new_text.is_empty() {
+            self.marked_range = None;
+            return Ok(());
+        }
+        let prov = ProvisionalComposition {
+            origin_anchor: self.anchor,
+            origin_head: self.head,
+            origin_range: self.selection_range(),
+        };
+        self.apply_provisional_text(prov, new_text, new_selected_range_utf16)
+    }
+
+    fn apply_provisional_text(
+        &mut self,
+        origin: ProvisionalComposition,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+    ) -> Result<(), ServiceError> {
+        self.sync_snapshot();
+        let range = origin.origin_range.clone();
+        if range.start > range.end {
+            return Err(ServiceError::InvalidRange);
+        }
+        self.position_in_snapshot(range.start)?;
+        self.position_in_snapshot(range.end)?;
+
+        let start = range.start;
+        self.snapshot.replace_range(range, new_text);
+        self.rebuild_line_index();
+        self.marked_range = Some(start..start + new_text.len());
+        self.provisional = Some(origin);
         if let Some(rel_utf16) = new_selected_range_utf16 {
             let rel_start =
                 self.utf8_offset_from_utf16(self.utf16_offset_from_utf8(start) + rel_utf16.start);
@@ -708,8 +827,54 @@ impl EditorModel {
                 self.utf8_offset_from_utf16(self.utf16_offset_from_utf8(start) + rel_utf16.end);
             self.anchor = rel_start;
             self.head = rel_end;
+        } else {
+            let end = start + new_text.len();
+            self.anchor = end;
+            self.head = end;
+        }
+        self.preferred_grapheme_col = None;
+        Ok(())
+    }
+
+    fn cancel_provisional(&mut self) {
+        if let Some(prov) = self.provisional.take() {
+            self.marked_range = None;
+            self.sync_snapshot();
+            self.anchor = self.snap_byte_to_boundary(prov.origin_anchor);
+            self.head = self.snap_byte_to_boundary(prov.origin_head);
+            self.preferred_grapheme_col = None;
+        }
+    }
+
+    fn commit_provisional_if_active(&mut self) -> Result<(), ServiceError> {
+        if let Some(prov) = self.provisional.take() {
+            if let Some(marked) = self.marked_range.take() {
+                let committed = self.snapshot[marked].to_owned();
+                self.sync_snapshot();
+                self.replace_range_bytes_committed(prov.origin_range, &committed)?;
+            } else {
+                self.sync_snapshot();
+            }
         }
         Ok(())
+    }
+
+    fn position_in_snapshot(&self, byte: usize) -> Result<Position, ServiceError> {
+        if byte > self.snapshot.len() || !self.snapshot.is_char_boundary(byte) {
+            return Err(ServiceError::InvalidRange);
+        }
+        let idx = self
+            .lines
+            .partition_point(|span| span.full_end <= byte)
+            .min(self.lines.len().saturating_sub(1));
+        let span = &self.lines[idx];
+        if byte < span.content.start || byte > span.content.end {
+            return Err(ServiceError::InvalidRange);
+        }
+        Ok(Position {
+            line: idx,
+            byte_column: byte - span.content.start,
+        })
     }
 
     pub fn byte_at_line_grapheme(&self, line_idx: usize, grapheme_col: usize) -> usize {
@@ -727,7 +892,7 @@ impl EditorModel {
         if offset == 0 {
             return 0;
         }
-        let pos = self.history.buffer().position(offset).unwrap_or(Position {
+        let pos = self.position_in_snapshot(offset).unwrap_or(Position {
             line: 0,
             byte_column: 0,
         });
@@ -748,7 +913,7 @@ impl EditorModel {
         if offset >= self.snapshot.len() {
             return self.snapshot.len();
         }
-        let pos = self.history.buffer().position(offset).unwrap_or(Position {
+        let pos = self.position_in_snapshot(offset).unwrap_or(Position {
             line: self.line_count() - 1,
             byte_column: 0,
         });
@@ -769,7 +934,7 @@ impl EditorModel {
         while target > 0 && !self.snapshot.is_char_boundary(target) {
             target -= 1;
         }
-        if self.history.buffer().position(target).is_err() && target > 0 {
+        if self.position_in_snapshot(target).is_err() && target > 0 {
             // Between `\r` and `\n`: snap back before `\r`.
             target -= 1;
         }
@@ -1075,5 +1240,83 @@ mod tests {
             ang_ed.text(),
             "@for (u of users; track u.id) {\n    <app-badge></app-badge>\n}"
         );
+    }
+
+    #[test]
+    fn provisional_ime_cancel_preserves_emoji_selection_and_undo_redo_stacks() {
+        // 1. Atomic confirm undo & redo for multi-step IME and dead-key composition.
+        let mut ed = EditorModel::from_text("a🚀b");
+        ed.set_cursor_byte("a🚀".len(), false);
+        ed.replace_and_mark_text_utf16(None, "漢", None).unwrap();
+        assert_eq!(ed.text(), "a🚀漢b");
+        assert!(!ed.is_dirty());
+        ed.replace_and_mark_text_utf16(None, "漢字", None).unwrap();
+        assert_eq!(ed.text(), "a🚀漢字b");
+        ed.replace_text_utf16(None, "漢字").unwrap();
+        assert_eq!(ed.text(), "a🚀漢字b");
+        assert!(ed.is_dirty());
+        assert!(ed.undo().unwrap());
+        assert_eq!(ed.text(), "a🚀b");
+        assert!(ed.redo().unwrap());
+        assert_eq!(ed.text(), "a🚀漢字b");
+
+        // 2. Cancelling over an existing emoji selection restores exact text and selection range.
+        let mut sel_ed = EditorModel::from_text("a🚀b");
+        sel_ed.set_cursor_byte(1, false);
+        sel_ed.set_cursor_byte(5, true);
+        assert_eq!(sel_ed.selection_range(), 1..5);
+        sel_ed
+            .replace_and_mark_text_utf16(None, "漢", None)
+            .unwrap();
+        assert_eq!(sel_ed.text(), "a漢b");
+        sel_ed.replace_and_mark_text_utf16(None, "", None).unwrap();
+        assert!(sel_ed.marked_range().is_none());
+        assert_eq!(sel_ed.text(), "a🚀b");
+        assert_eq!(sel_ed.selection_range(), 1..5);
+        assert!(!sel_ed.undo().unwrap());
+        assert!(!sel_ed.redo().unwrap());
+
+        // 3. Empty redo stack remains empty after cancel.
+        let mut empty_redo = EditorModel::from_text("ab");
+        empty_redo.set_cursor_byte(1, false);
+        empty_redo
+            .replace_and_mark_text_utf16(None, "漢", None)
+            .unwrap();
+        empty_redo
+            .replace_and_mark_text_utf16(None, "", None)
+            .unwrap();
+        assert!(!empty_redo.redo().unwrap());
+        assert_eq!(empty_redo.text(), "ab");
+
+        // 4. Prior redo stack and prior undo stack are both preserved when cancelling composition.
+        let mut prior_redo = EditorModel::from_text("ab");
+        prior_redo.set_cursor_byte(1, false);
+        prior_redo.insert_text("X").unwrap();
+        assert_eq!(prior_redo.text(), "aXb");
+        assert!(prior_redo.undo().unwrap());
+        assert_eq!(prior_redo.text(), "ab");
+        prior_redo.set_cursor_byte(1, false);
+        prior_redo
+            .replace_and_mark_text_utf16(None, "漢", None)
+            .unwrap();
+        assert_eq!(prior_redo.text(), "a漢b");
+        prior_redo
+            .replace_and_mark_text_utf16(None, "", None)
+            .unwrap();
+        assert_eq!(prior_redo.text(), "ab");
+        assert!(prior_redo.redo().unwrap());
+        assert_eq!(prior_redo.text(), "aXb");
+
+        // 5. Prior undo remains intact after cancel.
+        prior_redo.set_cursor_byte(2, false);
+        prior_redo
+            .replace_and_mark_text_utf16(None, "漢", None)
+            .unwrap();
+        prior_redo
+            .replace_and_mark_text_utf16(None, "", None)
+            .unwrap();
+        assert_eq!(prior_redo.text(), "aXb");
+        assert!(prior_redo.undo().unwrap());
+        assert_eq!(prior_redo.text(), "ab");
     }
 }
