@@ -3708,15 +3708,17 @@ impl NexoShellView {
             self.sync_active_syntax(cx);
             if let Some(editor) = self.editors.get(&tab_id).cloned() {
                 let valid = editor.update(cx, |ed, cx| {
-                    let rev_ok = hit
-                        .source_revision
-                        .is_none_or(|rev| ed.model.revision() == rev);
+                    let provenance_ok = if hit.from_open_buffer {
+                        hit.source_revision == Some(ed.model.revision())
+                    } else {
+                        !ed.model.is_dirty()
+                    };
                     let range_ok = validate_utf8_hit(
                         ed.model.text(),
                         &hit.bytes,
                         Some(hit.match_text.as_str()),
                     );
-                    if rev_ok && range_ok {
+                    if provenance_ok && range_ok {
                         ed.select_utf8_range(hit.source_revision, hit.bytes.clone(), cx)
                             .is_ok()
                     } else {
@@ -3767,11 +3769,12 @@ impl NexoShellView {
                         if !view.tabs.finish_open(&rel, open_seq) {
                             return;
                         }
-                        let valid_slice = validate_utf8_hit(
-                            &opened.text,
-                            &hit.bytes,
-                            Some(hit.match_text.as_str()),
-                        );
+                        let valid_slice = !hit.from_open_buffer
+                            && validate_utf8_hit(
+                                &opened.text,
+                                &hit.bytes,
+                                Some(hit.match_text.as_str()),
+                            );
                         let title = opened
                             .relative_path
                             .file_name()
@@ -3900,11 +3903,18 @@ impl NexoShellView {
                         let mut expected_rev = None;
                         let mut skipped_here = 0usize;
                         for item in &selected {
-                            let rev_ok = item.source_revision.is_none_or(|r| r == current_rev);
-                            if item.source_revision.is_some() {
-                                expected_rev = item.source_revision;
-                            }
-                            if rev_ok
+                            let provenance_ok = if file.from_open_buffer {
+                                match item.source_revision {
+                                    Some(rev) => {
+                                        expected_rev = Some(rev);
+                                        rev == current_rev
+                                    }
+                                    None => !ed.model.is_dirty(),
+                                }
+                            } else {
+                                item.source_revision.is_none() && !ed.model.is_dirty()
+                            };
+                            if provenance_ok
                                 && validate_utf8_hit(text, &item.bytes, Some(&item.match_text))
                             {
                                 verified.push((item.bytes.clone(), item.replacement_text.clone()));
@@ -3938,6 +3948,14 @@ impl NexoShellView {
                     }
                     continue;
                 }
+            }
+            if file.from_open_buffer || selected.iter().any(|i| i.source_revision.is_some()) {
+                open_skipped += selected.len();
+                open_errors.push(format!(
+                    "{}: la pestaña abierta se cerró antes de aplicar el reemplazo.",
+                    file.display_path
+                ));
+                continue;
             }
             disk_targets.push(file);
         }
@@ -9785,6 +9803,193 @@ mod tests {
                 "/* latte */\n".to_string(),
                 true
             ))
+        );
+    }
+
+    #[test]
+    fn gpui_search_preserves_case_distinct_file_identities() {
+        #[derive(Debug, Eq, PartialEq)]
+        struct CaseSearchOutcome {
+            groups_len: usize,
+            preview_len: usize,
+            upper_open_text: String,
+            upper_disk: String,
+            lower_disk: String,
+        }
+
+        let backend = Arc::new(InMemoryWorkspaceBackend::empty("case-identity-ws"));
+        backend.insert_file("src/A.ts", "export const token = 'needle';\n");
+        backend.insert_file("src/a.ts", "export const token = 'needle';\n");
+
+        let result_slot: Arc<Mutex<Option<CaseSearchOutcome>>> = Arc::new(Mutex::new(None));
+        let result_capture = Arc::clone(&result_slot);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.initial_backend = Some(backend.clone());
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(view.clone());
+                            view
+                        },
+                    )
+                    .expect("open offscreen shell window");
+
+                let view = view_slot.lock().unwrap().take().expect("view created");
+                let any_window: gpui::AnyWindowHandle = window.into();
+                let _ = window.update(cx, |shell, window, cx| {
+                    shell.open_global_search_panel(window, cx);
+                    shell.open_workspace_file(PathBuf::from("src/A.ts"), false, true, cx);
+                    shell
+                        .search_query_input
+                        .update(cx, |inp, cx| inp.set_text("needle", false, cx));
+                });
+                let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+
+                let async_backend = Arc::clone(&backend);
+                cx.spawn(async move |cx| {
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let opened = cx
+                            .update(|cx| {
+                                view.read(cx)
+                                    .tabs
+                                    .find_by_path(Path::new("src/A.ts"))
+                                    .is_some()
+                            })
+                            .unwrap_or(false);
+                        if opened {
+                            break;
+                        }
+                    }
+
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.trigger_global_search(cx);
+                    });
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let done = cx
+                            .update(|cx| {
+                                !view.read(cx).search.is_searching
+                                    && view.read(cx).search.groups.len() == 2
+                            })
+                            .unwrap_or(false);
+                        if done {
+                            break;
+                        }
+                    }
+
+                    let counts = window
+                        .update(cx, |shell, _, cx| {
+                            let groups_len = shell.search.groups.len();
+                            shell
+                                .search_replace_input
+                                .update(cx, |inp, cx| inp.set_text("patched", false, cx));
+                            shell.preview_global_replace(cx);
+                            let preview_len = shell
+                                .search
+                                .preview
+                                .as_ref()
+                                .map(|p| p.files.len())
+                                .unwrap_or(0);
+                            let upper_idx = shell
+                                .search
+                                .preview
+                                .as_ref()
+                                .and_then(|p| {
+                                    p.files.iter().position(|f| f.display_path == "src/A.ts")
+                                })
+                                .expect("upper file in preview");
+                            let lower_idx = shell
+                                .search
+                                .preview
+                                .as_ref()
+                                .and_then(|p| {
+                                    p.files.iter().position(|f| f.display_path == "src/a.ts")
+                                })
+                                .expect("lower file in preview");
+                            assert!(
+                                shell.search.preview.as_ref().unwrap().files[upper_idx]
+                                    .from_open_buffer
+                            );
+                            assert!(
+                                !shell.search.preview.as_ref().unwrap().files[lower_idx]
+                                    .from_open_buffer
+                            );
+                            // Uncheck src/A.ts so only src/a.ts is replaced.
+                            shell.search.toggle_preview_file(upper_idx);
+                            assert_eq!(shell.search.preview.as_ref().unwrap().selected_count(), 1);
+                            shell.apply_global_replace_preview(cx);
+                            (groups_len, preview_len)
+                        })
+                        .unwrap();
+
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let replaced = cx
+                            .update(|cx| view.read(cx).search.last_report.is_some())
+                            .unwrap_or(false);
+                        if replaced {
+                            break;
+                        }
+                    }
+
+                    let upper_open_text = cx
+                        .update(|cx| {
+                            let shell = view.read(cx);
+                            let upper_id = shell
+                                .tabs
+                                .find_by_path(Path::new("src/A.ts"))
+                                .expect("A.ts still open");
+                            shell.editors[&upper_id].read(cx).model.text().to_string()
+                        })
+                        .unwrap();
+                    let upper_disk = async_backend.read(Path::new("src/A.ts")).unwrap().text;
+                    let lower_disk = async_backend.read(Path::new("src/a.ts")).unwrap().text;
+
+                    *result_capture.lock().unwrap() = Some(CaseSearchOutcome {
+                        groups_len: counts.0,
+                        preview_len: counts.1,
+                        upper_open_text,
+                        upper_disk,
+                        lower_disk,
+                    });
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        assert_eq!(
+            result_slot.lock().unwrap().as_ref(),
+            Some(&CaseSearchOutcome {
+                groups_len: 2,
+                preview_len: 2,
+                upper_open_text: "export const token = 'needle';\n".to_string(),
+                upper_disk: "export const token = 'needle';\n".to_string(),
+                lower_disk: "export const token = 'patched';\n".to_string(),
+            })
         );
     }
 }

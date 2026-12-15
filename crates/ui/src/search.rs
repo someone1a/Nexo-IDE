@@ -205,9 +205,21 @@ pub struct DiskReplaceOutcome {
     pub errors: Vec<String>,
 }
 
-/// Canonical lowercase forward-slash comparison key for deduplicating workspace paths.
+/// Canonical exact-case forward-slash key for deduplicating equivalent relative path spellings
+/// (e.g. `./src\A.ts` and `src/A.ts`) without conflating paths that differ only by case.
 pub fn normalize_rel_key(path: &Path) -> String {
-    normalize_rel_display(path).to_ascii_lowercase()
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    if parts.is_empty() {
+        normalize_rel_display(path)
+    } else {
+        parts.join("/")
+    }
 }
 
 /// Validates that `bytes` is well-ordered, within bounds, on UTF-8 boundaries, and matches `expected`.
@@ -912,39 +924,42 @@ pub fn run_search_worker(
             break;
         }
 
-        // For regex searches, reuse clean open tab text if unchanged, else read cached disk file.
-        let entry = if let Some(open_doc) = open_map.get(&key)
-            && validate_utf8_hit(&open_doc.text, &hit.bytes, None)
-        {
-            build_match_entry(
-                next_hit_id,
-                &open_doc.path,
-                &open_doc.text,
-                hit.bytes,
-                Some(open_doc.revision),
-                true,
-            )
-        } else {
-            let need_read = cached_disk_file
-                .as_ref()
-                .is_none_or(|(cached_key, _)| cached_key != &key);
-            if need_read {
-                match backend.read(&hit.path) {
-                    Ok(opened) => {
-                        cached_disk_file = Some((key.clone(), opened.text));
-                    }
-                    Err(_) => {
-                        cached_disk_file = None;
-                        skipped_on_read += 1;
-                        continue;
-                    }
+        // Read disk snapshot (cached per exact path) so we never project stale disk ranges
+        // onto a modified open tab buffer solely by UTF-8 boundary coincidence.
+        let need_read = cached_disk_file
+            .as_ref()
+            .is_none_or(|(cached_key, _)| cached_key != &key);
+        if need_read {
+            match backend.read(&hit.path) {
+                Ok(opened) => {
+                    cached_disk_file = Some((key.clone(), opened.text));
+                }
+                Err(_) => {
+                    cached_disk_file = None;
+                    skipped_on_read += 1;
+                    continue;
                 }
             }
-            if let Some((_, ref disk_text)) = cached_disk_file {
-                build_match_entry(next_hit_id, &hit.path, disk_text, hit.bytes, None, false)
+        }
+        let Some((_, ref disk_text)) = cached_disk_file else {
+            skipped_on_read += 1;
+            continue;
+        };
+        let entry = if let Some(open_doc) = open_map.get(&key) {
+            if open_doc.text == *disk_text && validate_utf8_hit(&open_doc.text, &hit.bytes, None) {
+                build_match_entry(
+                    next_hit_id,
+                    &open_doc.path,
+                    &open_doc.text,
+                    hit.bytes,
+                    Some(open_doc.revision),
+                    true,
+                )
             } else {
                 None
             }
+        } else {
+            build_match_entry(next_hit_id, &hit.path, disk_text, hit.bytes, None, false)
         };
 
         let Some(entry) = entry else {
@@ -976,12 +991,7 @@ pub fn run_search_worker(
 
     match producer_res {
         Ok(mut summary) => {
-            if !request.regex && backend.search_backend().is_some() {
-                // `SearchQuery::global` counts disk hits including open paths; reconcile to accepted UI hits.
-                summary.hits = total_hits + disk_hits_accepted;
-            } else if backend.search_backend().is_none() {
-                summary.hits = total_hits + disk_hits_accepted;
-            }
+            summary.hits = total_hits + disk_hits_accepted;
             summary.skipped += skipped_on_read;
             summary.truncated = summary.truncated || truncated || summary.hits >= MAX_HITS;
             let _ =
@@ -1114,8 +1124,11 @@ pub fn apply_disk_replacements(
         if file.from_open_buffer || !file.is_editable() {
             continue;
         }
-        let selected: Vec<&ReplacePreviewItem> =
-            file.items.iter().filter(|item| item.selected).collect();
+        let selected: Vec<&ReplacePreviewItem> = file
+            .items
+            .iter()
+            .filter(|item| item.selected && item.source_revision.is_none())
+            .collect();
         if selected.is_empty() {
             continue;
         }
@@ -1350,8 +1363,15 @@ impl SearchState {
                 if hit.stale {
                     continue;
                 }
-                if let (Some(info), Some(expected_rev)) = (&open_info, hit.source_revision)
-                    && info.revision != expected_rev
+                if hit.from_open_buffer {
+                    let Some(info) = &open_info else {
+                        continue;
+                    };
+                    if hit.source_revision != Some(info.revision) {
+                        continue;
+                    }
+                } else if let Some(info) = &open_info
+                    && info.is_dirty
                 {
                     continue;
                 }
@@ -1835,5 +1855,249 @@ mod tests {
             Err(ServiceError::StaleRevision { .. })
         ));
         assert_eq!(model.text(), unsaved_snapshot);
+    }
+
+    #[test]
+    fn case_distinct_files_preserve_separate_groups_previews_and_disk_targets() {
+        assert_ne!(
+            normalize_rel_key(Path::new("src/A.ts")),
+            normalize_rel_key(Path::new("src/a.ts"))
+        );
+        assert_eq!(
+            normalize_rel_key(Path::new("./src\\A.ts")),
+            normalize_rel_key(Path::new("src/A.ts"))
+        );
+
+        let backend = Arc::new(InMemoryWorkspaceBackend::empty("case-ws"));
+        backend.insert_file("src/A.ts", "export const upper = 'needle';\n");
+        backend.insert_file("src/a.ts", "export const lower = 'needle';\n");
+
+        let open_docs = vec![OpenDocumentSnapshot {
+            path: PathBuf::from("src/A.ts"),
+            revision: Revision(7),
+            read_only: false,
+            text: "export const upper = 'needle';\n// dirty needle\n".to_string(),
+        }];
+
+        let (tx, rx) = mpsc::sync_channel(EVENT_CHANNEL_CAP);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = GlobalSearchRequest {
+            pattern: "needle".into(),
+            regex: false,
+            case_sensitive: true,
+            excludes: Vec::new(),
+        };
+        run_search_worker(Arc::clone(&backend) as _, req, open_docs, cancel, tx);
+
+        let mut state = SearchState::new();
+        let ws = (backend.workspace_id(), 1);
+        let (seq, _) = state.begin_search(ws, "needle".into(), String::new(), true, false);
+        for ev in rx {
+            match ev {
+                SearchWorkerEvent::Batch(items) => {
+                    assert!(state.accept_batch(ws, seq, items));
+                }
+                SearchWorkerEvent::Finished(summary) => {
+                    assert!(state.finish_search(ws, seq, summary));
+                }
+                SearchWorkerEvent::Error(err) => panic!("unexpected error: {err:?}"),
+            }
+        }
+
+        assert_eq!(state.groups.len(), 2, "A.ts and a.ts must stay separate");
+        let upper_group = state
+            .groups
+            .iter()
+            .find(|g| g.display_path == "src/A.ts")
+            .expect("upper group");
+        let lower_group = state
+            .groups
+            .iter()
+            .find(|g| g.display_path == "src/a.ts")
+            .expect("lower group");
+        assert_eq!(upper_group.hits.len(), 2);
+        assert!(upper_group.hits.iter().all(|h| h.from_open_buffer));
+        assert_eq!(lower_group.hits.len(), 1);
+        assert!(!lower_group.hits[0].from_open_buffer);
+
+        let mut open_infos = std::collections::HashMap::new();
+        open_infos.insert(
+            normalize_rel_key(Path::new("src/A.ts")),
+            OpenTabSearchInfo {
+                path: PathBuf::from("src/A.ts"),
+                revision: Revision(7),
+                is_dirty: true,
+                is_read_only: false,
+                is_blocked_by_explorer: false,
+            },
+        );
+        let lower_idx = {
+            let preview = state
+                .build_preview("patched".into(), |p| {
+                    open_infos.get(&normalize_rel_key(p)).cloned()
+                })
+                .unwrap();
+            assert_eq!(preview.files.len(), 2);
+            let u_idx = preview
+                .files
+                .iter()
+                .position(|f| f.display_path == "src/A.ts")
+                .unwrap();
+            let l_idx = preview
+                .files
+                .iter()
+                .position(|f| f.display_path == "src/a.ts")
+                .unwrap();
+            assert!(preview.files[u_idx].from_open_buffer);
+            assert!(!preview.files[l_idx].from_open_buffer);
+            u_idx
+        };
+        // Deselect A.ts so only a.ts is replaced on disk.
+        state.toggle_preview_file(lower_idx);
+        let files = state.preview.as_ref().unwrap().files.clone();
+        let outcome = apply_disk_replacements(backend.as_ref(), &files);
+        assert_eq!(outcome.applied_files, 1);
+        assert_eq!(outcome.applied_hits, 1);
+        assert_eq!(
+            backend.read(Path::new("src/a.ts")).unwrap().text,
+            "export const lower = 'patched';\n"
+        );
+        assert_eq!(
+            backend.read(Path::new("src/A.ts")).unwrap().text,
+            "export const upper = 'needle';\n// dirty needle\n".replace("// dirty needle\n", "")
+        );
+    }
+
+    #[test]
+    fn regex_worker_rejects_disk_hit_when_open_buffer_differs_and_enforces_provenance() {
+        struct FixedRegexBackend;
+        impl WorkspaceSearchBackend for FixedRegexBackend {
+            fn search_global(
+                &self,
+                _: &GlobalSearchRequest,
+                _: &AtomicBool,
+                sender: &mpsc::SyncSender<GlobalSearchHit>,
+            ) -> Result<GlobalSearchSummary, GlobalSearchError> {
+                sender
+                    .send(GlobalSearchHit {
+                        path: PathBuf::from("src/app.ts"),
+                        bytes: 0..5,
+                    })
+                    .unwrap();
+                sender
+                    .send(GlobalSearchHit {
+                        path: PathBuf::from("src/clean.ts"),
+                        bytes: 0..5,
+                    })
+                    .unwrap();
+                Ok(GlobalSearchSummary {
+                    hits: 2,
+                    skipped: 0,
+                    truncated: false,
+                })
+            }
+        }
+
+        struct RegexTestWorkspace {
+            inner: InMemoryWorkspaceBackend,
+        }
+        impl WorkspaceBackend for RegexTestWorkspace {
+            fn workspace_id(&self) -> WorkspaceId {
+                self.inner.workspace_id()
+            }
+            fn workspace_name(&self) -> &str {
+                self.inner.workspace_name()
+            }
+            fn entries(
+                &self,
+                rel: &Path,
+            ) -> Result<Vec<crate::explorer::WorkspaceEntry>, ServiceError> {
+                self.inner.entries(rel)
+            }
+            fn read(
+                &self,
+                rel: &Path,
+            ) -> Result<crate::explorer::OpenedWorkspaceFile, ServiceError> {
+                self.inner.read(rel)
+            }
+            fn save(
+                &self,
+                rel: &Path,
+                expected: &str,
+                text: String,
+            ) -> Result<crate::explorer::SaveOutcome, crate::explorer::SaveFailure> {
+                self.inner.save(rel, expected, text)
+            }
+            fn search_backend(&self) -> Option<&dyn WorkspaceSearchBackend> {
+                Some(&FixedRegexBackend)
+            }
+        }
+
+        let ws_backend = Arc::new(RegexTestWorkspace {
+            inner: InMemoryWorkspaceBackend::empty("regex-ws"),
+        });
+        ws_backend.inner.insert_file("src/app.ts", "alpha = 1;\n");
+        ws_backend.inner.insert_file("src/clean.ts", "alpha = 2;\n");
+
+        // `src/app.ts` open buffer has different text whose bytes 0..5 are still valid UTF-8 ("hello").
+        let open_docs = vec![
+            OpenDocumentSnapshot {
+                path: PathBuf::from("src/app.ts"),
+                revision: Revision(3),
+                read_only: false,
+                text: "hello = 1;\n".to_string(),
+            },
+            OpenDocumentSnapshot {
+                path: PathBuf::from("src/clean.ts"),
+                revision: Revision(1),
+                read_only: false,
+                text: "alpha = 2;\n".to_string(),
+            },
+        ];
+
+        let (tx, rx) = mpsc::sync_channel(EVENT_CHANNEL_CAP);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = GlobalSearchRequest {
+            pattern: "alpha".into(),
+            regex: true,
+            case_sensitive: true,
+            excludes: Vec::new(),
+        };
+        run_search_worker(Arc::clone(&ws_backend) as _, req, open_docs, cancel, tx);
+
+        let mut entries = Vec::new();
+        let mut final_summary = None;
+        for ev in rx {
+            match ev {
+                SearchWorkerEvent::Batch(items) => entries.extend(items),
+                SearchWorkerEvent::Finished(s) => final_summary = Some(s),
+                SearchWorkerEvent::Error(err) => panic!("unexpected error: {err:?}"),
+            }
+        }
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].display_path, "src/clean.ts");
+        assert_eq!(entries[0].match_text, "alpha");
+        assert_eq!(entries[0].source_revision, Some(Revision(1)));
+        assert!(entries[0].from_open_buffer);
+        assert_eq!(final_summary.unwrap().skipped, 1);
+
+        // Preview must reject an open-buffer hit when its tab was closed or revision moved.
+        let mut state = SearchState::new();
+        let ws = (ws_backend.workspace_id(), 1);
+        let (seq, _) = state.begin_search(ws, "alpha".into(), String::new(), true, true);
+        assert!(state.accept_batch(ws, seq, entries));
+        assert!(state.finish_search(ws, seq, final_summary.unwrap()));
+        assert!(state.build_preview("beta".into(), |_| None).is_err());
+        assert!(
+            state
+                .build_preview("beta".into(), |_| Some(OpenTabSearchInfo {
+                    path: PathBuf::from("src/clean.ts"),
+                    revision: Revision(2),
+                    is_dirty: true,
+                    is_read_only: false,
+                    is_blocked_by_explorer: false,
+                }))
+                .is_err()
+        );
     }
 }
