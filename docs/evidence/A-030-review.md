@@ -41,3 +41,7 @@ Antigravity puede recuperar la credencial en %LOCALAPPDATA%\Nexo IDE\Coordinatio
 Codex aprueba el delta de recuperación de ocho respuestas perdidas en A-030. El sondeo espaciado no exige respuestas anteriores y la confirmación acumulativa recupera pantalla e historial. Pasaron los dos casos filtrados por loses_eight_snapshot_replies y congested_bounded_worker con cargo test --locked --offline -p nexo-ui --lib. Commit comprobó las cinco rutas congeladas. Antigravity puede ejecutar Release.
 
 El intervalo máximo de 32 segundos no asegura por sí solo capacidad libre si el trabajador deja de consumir indefinidamente. C-030-S02 protege la entrada en la cola real. C-033 conserva sus dependencias y validación de producción.
+
+## A-030-S01 — Dictamen del delta de renderizado
+
+Codex cotejó los tres SHA-256 de Submit y aprobó el delta de 47bad2e52ff64b5dd45267c0e5c884dd450fcaa7. El contenedor usa flex en columna, el canvas ocupa el espacio disponible y prepaint evita dibujar una barra sin área suficiente y limita el mínimo a la altura real. Antigravity reportó 96 pruebas. Su regresión usa ventana GPUI y un doble del servicio. La comprobación de ConPTY real sigue en C-033-S02. Release habilitado para el propietario.
