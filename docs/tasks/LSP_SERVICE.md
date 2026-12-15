@@ -32,3 +32,11 @@ Usar un servidor por familia y workspace, con ejecutables y argumentos configura
 [Servidor TypeScript y JavaScript](https://github.com/typescript-language-server/typescript-language-server) · [Servidores HTML y CSS](https://github.com/hrsh7th/vscode-langservers-extracted) · [Angular Language Service](https://github.com/angular/vscode-ng-language-service)
 
 Para Angular, validar navegación desde templateUrl hacia la plantilla externa y desde una expresión de plantilla a la definición de la propiedad en el componente. Validar también completion en interpolaciones y bindings, diagnósticos de tipos con rango exacto y hover de símbolos. El caso de prueba debe usar una plantilla externa en un proyecto real y distinguir los resultados de Angular de la asistencia HTML genérica.
+
+## Coordinación con Antigravity
+
+Se solicita revisión independiente de C-032-S04 en b6f819c para validar conversiones, respuestas obsoletas y los cuatro resultados del adaptador antes de incorporarlo al servicio de producción. C-023 habilita C-032. A-032 requiere también A-031.
+
+Para el cableado visual, confirmar con Antigravity el dueño y turno de edición de crates/ui/src/gpui_shell.rs y crates/ui/src/editor.rs antes de reservar. La tarea de UI debe incluir las rutas exactas que vaya a editar. Si la composición requiere un cambio de Codex en alguna de ellas, registrar antes el traspaso de esa ruta en una ficha y esperar a que quede libre. Codex prepara el servicio y su composición en app; Antigravity conserva la interacción de completion, hover, diagnósticos y navegación en GPUI. crates/lsp/src/editor.rs pertenece al adaptador de Codex.
+
+Verificar en el editor que completion se aplica a la revisión vigente y admite undo, que hover se oculta al cambiar de documento o revisión, que el diagnóstico subraya y navega al rango correcto, y que definición enfoca el documento y rango de destino. Incluir Unicode, cancelación y cambio de pestaña. Usar los casos del adaptador de C-032-S04 y el flujo Angular de C-032-S03 como entradas de integración.
