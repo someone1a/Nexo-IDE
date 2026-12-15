@@ -10,4 +10,4 @@ Las siete copias están en C:/Users/carra/.gemini/antigravity/brain/646d20af-137
 6. A-034 Live Server. La copia expone live_server_ui.rs. Conectar al servidor real después de C-034 y preservar el prefijo loopback y el control explícito.
 7. A-031 Git. La copia expone git_ui.rs y consume el contrato. C-031 y A-030 siguen siendo los gates para incorporar la interfaz.
 
-A-024 y A-025 comparten gpui_shell.rs. Portar una entrega a la vez en esa ruta y verificar su delta sobre el HEAD resultante. A-027 puede utilizar el delta del editor con rutas disjuntas. Conservar el candidato anterior hasta disponer de un conjunto integrado y validado.
+A-024 y A-025 comparten gpui_shell.rs. Portar una entrega a la vez en esa ruta y verificar su delta sobre el HEAD resultante. A-024 ya reservó editor.rs y lib.rs. A-027 espera el Release de A-024 en esas rutas y vuelve a validar el delta sobre el resultado. El hunk de lib.rs requiere reconciliar el nuevo registro de Formatter. Conservar el candidato anterior hasta disponer de un conjunto integrado y validado.
