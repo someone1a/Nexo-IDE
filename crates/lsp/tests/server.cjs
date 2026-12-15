@@ -1,7 +1,15 @@
 const assert = require('node:assert/strict');
 const mode = require('node:path').basename(process.cwd()).split('-').pop();
 let buffer = Buffer.alloc(0);
-const order = ['initialize','initialized','textDocument/didOpen','textDocument/didChange','textDocument/didClose','shutdown','exit'];
+const order = ['initialize','initialized','textDocument/didOpen',
+  'textDocument/didChange','textDocument/didChange','textDocument/didChange',
+  'textDocument/didClose','shutdown','exit'];
+const changes = [
+  {text:'x', range:{start:{line:0,character:2},end:{line:0,character:3}}},
+  {text:'🙂\r\n中', range:{start:{line:0,character:0},end:{line:0,character:4}}},
+  {text:'', range:{start:{line:0,character:0},end:{line:1,character:1}}},
+];
+let version = 1;
 function reply(id,result) {
   const body = JSON.stringify({jsonrpc:'2.0',id,result});
   process.stdout.write('Content-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body);
@@ -17,9 +25,9 @@ function handle({method,id,params}) {
     assert.equal(params.textDocument.version,1);
     assert.equal(params.textDocument.text,'🙂ab');
   } else if (method === 'textDocument/didChange') {
-    assert.equal(params.textDocument.version,2);
-    assert.deepEqual(params.contentChanges,mode==='full'?[{text:'🙂xb'}]:
-      [{range:{start:{line:0,character:2},end:{line:0,character:3}},text:'x'}]);
+    assert.equal(params.textDocument.version,++version);
+    const change = changes.shift();
+    assert.deepEqual(params.contentChanges,mode==='full'?[{text:version===2?'🙂xb':change.text}]:[change]);
   } else if (method === 'shutdown') {
     if (mode!=='hang') reply(id,null);
   } else if (method === 'exit') process.exit(0);

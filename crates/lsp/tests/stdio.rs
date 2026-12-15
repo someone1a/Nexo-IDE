@@ -50,6 +50,14 @@ fn child_protocol() {
         assert!(s.change(&key, 0, 4..5, "x").is_err());
         assert!(s.change(&key, 1, 2..5, "x").is_err());
         assert_eq!(s.change(&key, 1, 4..5, "x").unwrap(), 2);
+        assert!(s.sync_snapshot(&key, 1, "🙂xb").is_err());
+        assert!(
+            s.sync_snapshot(&key, 2, &"x".repeat(512 * 1024 + 1))
+                .is_err()
+        );
+        assert_eq!(s.sync_snapshot(&key, 2, "🙂xb").unwrap(), 2);
+        assert_eq!(s.sync_snapshot(&key, 2, "🙂\r\n中").unwrap(), 3);
+        assert_eq!(s.sync_snapshot(&key, 3, "").unwrap(), 4);
         s.close(&key).unwrap();
         if mode == "hang" {
             assert_eq!(s.shutdown().unwrap_err().kind(), ErrorKind::TimedOut);

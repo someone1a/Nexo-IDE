@@ -323,6 +323,19 @@ impl<'a> Server<'a> {
         );
         Ok(key)
     }
+    /// Publish the latest snapshot from the editor after edits have been coalesced.
+    /// `expected` is the last acknowledged version of this open document.
+    pub fn sync_snapshot(&mut self, key: &str, expected: i32, text: &str) -> io::Result<i32> {
+        let doc = self.docs.get(key).ok_or_else(invalid)?;
+        if doc.version != expected || text.len() > MAX_TEXT {
+            return Err(invalid());
+        }
+        if doc.text == text {
+            return Ok(expected);
+        }
+        self.change(key, expected, 0..doc.text.len(), text)
+    }
+
     pub fn change(
         &mut self,
         key: &str,
