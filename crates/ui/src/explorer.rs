@@ -94,6 +94,11 @@ pub trait WorkspaceBackend: Send + Sync {
     fn explorer_mutations(&self) -> Option<&dyn nexo_contracts::explorer::ExplorerMutations> {
         None
     }
+
+    /// Optional C-021 global search backend (regex + workspace-confined disk traversal).
+    fn search_backend(&self) -> Option<&dyn crate::search::WorkspaceSearchBackend> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

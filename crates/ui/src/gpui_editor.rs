@@ -237,6 +237,40 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Selects a verified UTF-8 byte range (checking `expected_revision` if given) and scrolls
+    /// the cursor into view.
+    pub fn select_utf8_range(
+        &mut self,
+        expected_revision: Option<nexo_contracts::Revision>,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), nexo_contracts::ServiceError> {
+        self.model.select_utf8_range(expected_revision, range)?;
+        let rows = self.viewport_lines();
+        self.model.ensure_cursor_visible(rows);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies one or more verified non-overlapping UTF-8 byte replacements as a single atomic
+    /// edit transaction and scrolls the resulting cursor into view.
+    pub fn replace_ranges_bytes(
+        &mut self,
+        expected_revision: Option<nexo_contracts::Revision>,
+        replacements: Vec<(Range<usize>, String)>,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, nexo_contracts::ServiceError> {
+        let count = self
+            .model
+            .replace_ranges_bytes(expected_revision, replacements)?;
+        if count > 0 {
+            let rows = self.viewport_lines();
+            self.model.ensure_cursor_visible(rows);
+            cx.notify();
+        }
+        Ok(count)
+    }
+
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if !self.model.is_read_only() && self.model.backspace_smart().is_ok() {
             self.after_edit(cx);

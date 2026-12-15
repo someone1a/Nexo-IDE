@@ -4,7 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,11 @@ use crate::gpui_editor::{EditorView, bind_editor_keys};
 use crate::palette::{
     IdeCommandId, PaletteEntry, PaletteMode, PaletteState, WorkspaceSwitchPrompt,
 };
+use crate::search::{
+    EVENT_CHANNEL_CAP, GlobalSearchRequest, LocalSearchState, OpenDocumentSnapshot,
+    OpenTabSearchInfo, ReplacePreview, SearchMatchEntry, SearchState, SearchWorkerEvent,
+    apply_disk_replacements, parse_exclude_globs, run_search_worker, validate_utf8_hit,
+};
 use crate::shell::{
     ACTIVITY_RAIL_WIDTH, BottomTab, FocusZone, MIN_EDITOR_WIDTH, SPLITTER_HIT_PX,
     STATUS_BAR_HEIGHT, ShellState, SidebarView, SplitterTarget, TITLE_BAR_HEIGHT,
@@ -62,6 +68,11 @@ actions!(
         OpenFolder,
         OpenQuickOpen,
         OpenCommandPalette,
+        OpenGlobalSearch,
+        OpenLocalFind,
+        OpenLocalReplace,
+        FindNextMatch,
+        FindPrevMatch,
         SaveActiveFile,
         ReloadActiveFile,
         CloseActiveTab,
@@ -1024,6 +1035,13 @@ pub struct NexoShellView {
     active_explorer_mutation: Option<ActiveExplorerMutation>,
     explorer_dialog_focus: FocusHandle,
     explorer_input: Entity<NexoTextInput>,
+    search: SearchState,
+    search_query_input: Entity<NexoTextInput>,
+    search_replace_input: Entity<NexoTextInput>,
+    search_exclude_input: Entity<NexoTextInput>,
+    local_search: LocalSearchState,
+    local_find_input: Entity<NexoTextInput>,
+    local_replace_input: Entity<NexoTextInput>,
     status_notice: Option<String>,
     dragging: Option<DragSplitter>,
     resize_events: usize,
@@ -1031,6 +1049,7 @@ pub struct NexoShellView {
 
 impl Drop for NexoShellView {
     fn drop(&mut self) {
+        self.search.cancel_active();
         let _ = self
             .persist_queue
             .shutdown_with_timeout(Duration::from_millis(50));
@@ -1100,6 +1119,62 @@ impl NexoShellView {
             cx.notify();
         })
         .detach();
+        let search_query_input =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Buscar en archivos…", cx));
+        let search_replace_input =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Reemplazar por…", cx));
+        let search_exclude_input =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Excluir globs (ej. *.spec.ts)", cx));
+        let local_find_input =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Buscar en documento…", cx));
+        let local_replace_input =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Reemplazar en documento…", cx));
+
+        cx.observe(&search_query_input, |this: &mut Self, input, cx| {
+            let text = input.read(cx).text().to_string();
+            this.search.query = text.clone();
+            if this
+                .search
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.query != text)
+            {
+                this.search.preview = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&search_replace_input, |this: &mut Self, input, cx| {
+            let text = input.read(cx).text().to_string();
+            this.search.replace_text = text.clone();
+            if this
+                .search
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.replacement != text)
+            {
+                this.search.preview = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&search_exclude_input, |this: &mut Self, input, cx| {
+            this.search.exclude_text = input.read(cx).text().to_string();
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&local_find_input, |this: &mut Self, _, cx| {
+            if this.local_search.open {
+                this.recompute_local_search(true, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&local_replace_input, |this: &mut Self, input, cx| {
+            this.local_search.replace_text = input.read(cx).text().to_string();
+            cx.notify();
+        })
+        .detach();
         let initial_name = config
             .initial_backend
             .as_ref()
@@ -1140,6 +1215,13 @@ impl NexoShellView {
             active_explorer_mutation: None,
             explorer_dialog_focus: cx.focus_handle(),
             explorer_input,
+            search: SearchState::new(),
+            search_query_input,
+            search_replace_input,
+            search_exclude_input,
+            local_search: LocalSearchState::default(),
+            local_find_input,
+            local_replace_input,
             status_notice: empty_notice,
             dragging: None,
             resize_events: 0,
@@ -1220,6 +1302,15 @@ impl NexoShellView {
         }
         self.explorer_input
             .update(cx, |inp, cx| inp.set_theme(next_theme.clone(), cx));
+        for input in [
+            &self.search_query_input,
+            &self.search_replace_input,
+            &self.search_exclude_input,
+            &self.local_find_input,
+            &self.local_replace_input,
+        ] {
+            input.update(cx, |inp, cx| inp.set_theme(next_theme.clone(), cx));
+        }
         for editor in self.editors.values() {
             let cloned = next_theme.clone();
             editor.update(cx, |ed, cx| ed.set_theme(cloned, cx));
@@ -1587,10 +1678,47 @@ impl NexoShellView {
             window.focus(&self.handles.palette);
             return;
         }
-        if self.state.focus_zone == FocusZone::EditorArea
-            && let Some(editor) = self.active_editor()
+        if self.state.focus_zone == FocusZone::EditorArea {
+            let local_search_focused = self.local_search.open
+                && (self
+                    .local_find_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    || self
+                        .local_replace_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window));
+            if local_search_focused {
+                return;
+            }
+            if let Some(editor) = self.active_editor() {
+                window.focus(&editor.read(cx).focus_handle);
+                return;
+            }
+        }
+        if self.state.focus_zone == FocusZone::PrimarySidebar
+            && self.state.active_sidebar == SidebarView::Search
         {
-            window.focus(&editor.read(cx).focus_handle);
+            let search_focused = self
+                .search_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                || self
+                    .search_replace_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self
+                    .search_exclude_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+            if !search_focused {
+                window.focus(&self.search_query_input.read(cx).focus_handle(cx));
+            }
             return;
         }
         if self.state.focus_zone == FocusZone::BottomPanel
@@ -2384,6 +2512,9 @@ impl NexoShellView {
         self.switch_coord.cancel_pending_save_all();
         self.palette.close();
         self.quick_open_files.clear();
+        self.search
+            .reset_for_workspace(Some((ws_id, self.workspace_epoch)));
+        self.local_search = LocalSearchState::default();
         self.explorer = ExplorerState::new(ws_name.clone());
         self.status_notice = Some(format!("Workspace activo: {ws_name} (id={})", ws_id.0));
         if self
@@ -2601,6 +2732,40 @@ impl NexoShellView {
         self.open_palette(PaletteMode::CommandPalette, w, cx);
     }
 
+    fn on_open_global_search(
+        &mut self,
+        _: &OpenGlobalSearch,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_global_search_panel(w, cx);
+    }
+
+    fn on_open_local_find(&mut self, _: &OpenLocalFind, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_local_find_bar(false, w, cx);
+    }
+
+    fn on_open_local_replace(
+        &mut self,
+        _: &OpenLocalReplace,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_find_bar(true, w, cx);
+    }
+
+    fn on_find_next_match(&mut self, _: &FindNextMatch, _: &mut Window, cx: &mut Context<Self>) {
+        if self.local_search.open {
+            self.step_local_search(true, cx);
+        }
+    }
+
+    fn on_find_prev_match(&mut self, _: &FindPrevMatch, _: &mut Window, cx: &mut Context<Self>) {
+        if self.local_search.open {
+            self.step_local_search(false, cx);
+        }
+    }
+
     fn on_reload_active(&mut self, _: &ReloadActiveFile, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.tabs.active {
             self.reload_tab_from_disk(id, cx);
@@ -2662,6 +2827,15 @@ impl NexoShellView {
         if self.exit_coord.prompt.take().is_some() {
             self.exit_coord.save_all_pending = false;
             closed = true;
+        }
+        if !closed && self.local_search.open {
+            self.local_search.open = false;
+            self.state.focus_zone = FocusZone::EditorArea;
+            if let Some(editor) = self.active_editor() {
+                w.focus(&editor.read(cx).focus_handle);
+            }
+            cx.notify();
+            return;
         }
         if closed {
             self.focus_active_zone(w, cx);
@@ -3158,9 +3332,12 @@ impl NexoShellView {
         let t = &self.theme.tokens;
         let width = self.state.clamped_primary_width();
         let view = self.state.active_sidebar;
-        let header_actions = div().flex().flex_row().items_center().gap(px(4.)).when(
-            view == SidebarView::Explorer,
-            |row| {
+        let header_actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .when(view == SidebarView::Explorer, |row| {
                 row.child(self.icon_toggle_button(
                     "explorer-new-file",
                     "icons/file.svg",
@@ -3207,11 +3384,34 @@ impl NexoShellView {
                         cx.notify();
                     }),
                 ))
-            },
-        );
+            })
+            .when(view == SidebarView::Search, |row| {
+                row.child(self.icon_toggle_button(
+                    "search-refresh",
+                    "icons/refresh.svg",
+                    false,
+                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                        this.trigger_global_search(cx);
+                        this.focus_active_zone(w, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(self.icon_toggle_button(
+                    "search-clear",
+                    "icons/close.svg",
+                    false,
+                    cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                        this.clear_global_search(cx);
+                        this.focus_active_zone(w, cx);
+                        cx.notify();
+                    }),
+                ))
+            });
 
         let body = if view == SidebarView::Explorer {
             self.render_explorer_body(cx)
+        } else if view == SidebarView::Search {
+            self.render_search_sidebar(cx)
         } else {
             let hint = match view {
                 SidebarView::Explorer => "",
@@ -3317,6 +3517,1295 @@ impl NexoShellView {
         )
         .child(body)
         .into_any_element()
+    }
+
+    fn open_global_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_sidebar = SidebarView::Search;
+        self.state.user_primary_open = true;
+        self.state.focus_zone = FocusZone::PrimarySidebar;
+        window.focus(&self.search_query_input.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn clear_global_search(&mut self, cx: &mut Context<Self>) {
+        let ws = self
+            .backend
+            .as_ref()
+            .map(|b| (b.workspace_id(), self.workspace_epoch));
+        self.search.reset_for_workspace(ws);
+        self.search_query_input
+            .update(cx, |inp, cx| inp.set_text("", false, cx));
+        self.search_replace_input
+            .update(cx, |inp, cx| inp.set_text("", false, cx));
+        cx.notify();
+    }
+
+    fn collect_open_search_snapshots(&self, cx: &App) -> Vec<OpenDocumentSnapshot> {
+        let mut out = Vec::new();
+        for tab in &self.tabs.tabs {
+            let Some(rel) = tab.relative_path.as_ref() else {
+                continue;
+            };
+            let Some(ed) = self.editors.get(&tab.id) else {
+                continue;
+            };
+            let model = &ed.read(cx).model;
+            out.push(OpenDocumentSnapshot {
+                path: rel.clone(),
+                revision: model.revision(),
+                read_only: tab.is_read_only_recovery || model.is_read_only(),
+                text: model.text().to_string(),
+            });
+        }
+        out
+    }
+
+    fn trigger_global_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_query_input.read(cx).text().to_string();
+        let exclude_raw = self.search_exclude_input.read(cx).text().to_string();
+        let case_sensitive = self.search.case_sensitive;
+        let regex = self.search.regex;
+
+        let Some(backend) = self.backend.clone() else {
+            self.search.cancel_active();
+            self.search.error = Some("Abre primero una carpeta de workspace (Ctrl+O).".into());
+            cx.notify();
+            return;
+        };
+
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        if query.is_empty() {
+            self.search.reset_for_workspace(Some(expected_ws));
+            self.search.error =
+                Some("Introduce un texto o patrón para buscar en el workspace.".into());
+            cx.notify();
+            return;
+        }
+
+        let excludes = match parse_exclude_globs(&exclude_raw) {
+            Ok(list) => list,
+            Err(err) => {
+                self.search.reset_for_workspace(Some(expected_ws));
+                self.search.error = Some(err.describe());
+                cx.notify();
+                return;
+            }
+        };
+
+        let open_docs = self.collect_open_search_snapshots(cx);
+        let (seq, cancelled) = self.search.begin_search(
+            expected_ws,
+            query.clone(),
+            exclude_raw,
+            case_sensitive,
+            regex,
+        );
+        let request = GlobalSearchRequest {
+            pattern: query,
+            regex,
+            case_sensitive,
+            excludes,
+        };
+
+        let (event_tx, event_rx) = mpsc::sync_channel::<SearchWorkerEvent>(EVENT_CHANNEL_CAP);
+        let worker_cancel = Arc::clone(&cancelled);
+        if let Err(err) = std::thread::Builder::new()
+            .name("nexo-search-worker".into())
+            .spawn(move || {
+                run_search_worker(backend, request, open_docs, worker_cancel, event_tx);
+            })
+        {
+            self.search.fail_search(
+                expected_ws,
+                seq,
+                crate::search::GlobalSearchError::Workspace(nexo_contracts::ServiceError::Io(
+                    err.kind(),
+                )),
+            );
+            cx.notify();
+            return;
+        }
+
+        let shared_rx = Arc::new(Mutex::new(event_rx));
+        let loop_cancel = Arc::clone(&cancelled);
+        cx.spawn(async move |this, cx| {
+            loop {
+                if loop_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let rx_step = Arc::clone(&shared_rx);
+                let cancel_step = Arc::clone(&loop_cancel);
+                let polled = cx
+                    .background_spawn(async move {
+                        let Ok(guard) = rx_step.lock() else {
+                            return None;
+                        };
+                        loop {
+                            if cancel_step.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            match guard.recv_timeout(Duration::from_millis(25)) {
+                                Ok(ev) => return Some(ev),
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                            }
+                        }
+                    })
+                    .await;
+
+                let Some(event) = polled else {
+                    break;
+                };
+                let terminal = matches!(
+                    event,
+                    SearchWorkerEvent::Finished(_) | SearchWorkerEvent::Error(_)
+                );
+                let mut keep_going = false;
+                let _ = this.update(cx, |view, cx| {
+                    if !view.is_workspace_current(expected_ws) || view.search.active_seq != seq {
+                        return;
+                    }
+                    keep_going = match event {
+                        SearchWorkerEvent::Batch(items) => {
+                            view.search.accept_batch(expected_ws, seq, items)
+                        }
+                        SearchWorkerEvent::Finished(summary) => {
+                            view.search.finish_search(expected_ws, seq, summary);
+                            false
+                        }
+                        SearchWorkerEvent::Error(err) => {
+                            view.search.fail_search(expected_ws, seq, err);
+                            false
+                        }
+                    };
+                    cx.notify();
+                });
+                if terminal || !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn navigate_to_search_hit(
+        &mut self,
+        hit: SearchMatchEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_path_blocked_by_explorer_mutation(&hit.path) {
+            self.status_notice = Some(
+                "Operación del explorador en curso sobre esa ruta; espera a que termine.".into(),
+            );
+            cx.notify();
+            return;
+        }
+
+        if let Some(tab_id) = self.tabs.find_by_path(&hit.path) {
+            self.tabs.activate(tab_id);
+            self.sync_active_syntax(cx);
+            if let Some(editor) = self.editors.get(&tab_id).cloned() {
+                let valid = editor.update(cx, |ed, cx| {
+                    let rev_ok = hit
+                        .source_revision
+                        .is_none_or(|rev| ed.model.revision() == rev);
+                    let range_ok = validate_utf8_hit(
+                        ed.model.text(),
+                        &hit.bytes,
+                        Some(hit.match_text.as_str()),
+                    );
+                    if rev_ok && range_ok {
+                        ed.select_utf8_range(hit.source_revision, hit.bytes.clone(), cx)
+                            .is_ok()
+                    } else {
+                        false
+                    }
+                });
+                if valid {
+                    self.state.focus_zone = FocusZone::EditorArea;
+                    window.focus(&editor.read(cx).focus_handle);
+                    self.schedule_persist_state(cx);
+                } else {
+                    self.search.mark_hit_stale(hit.id);
+                    self.status_notice = Some(
+                        "La coincidencia quedó obsoleta tras cambios en el archivo; vuelve a buscar."
+                            .into(),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        let Some(backend) = self.backend.clone() else {
+            self.status_notice = Some("Abre primero una carpeta de workspace (Ctrl+O).".into());
+            cx.notify();
+            return;
+        };
+        if let Some(msg) = check_ambiguous_explorer_paths(&self.tabs, &hit.path) {
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        }
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        let rel = hit.path.clone();
+        let Some(open_seq) = self.tabs.begin_open(&rel) else {
+            return;
+        };
+        let req_path = rel.clone();
+        let task = cx.background_spawn(async move { backend.read(&req_path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
+                match result {
+                    Ok(opened) => {
+                        if !view.tabs.finish_open(&rel, open_seq) {
+                            return;
+                        }
+                        let valid_slice = validate_utf8_hit(
+                            &opened.text,
+                            &hit.bytes,
+                            Some(hit.match_text.as_str()),
+                        );
+                        let title = opened
+                            .relative_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| normalize_rel_display(&opened.relative_path));
+                        view.explorer.last_error = None;
+                        let tab_id = view.mount_editor_tab(
+                            title,
+                            Some(opened.relative_path),
+                            opened.text,
+                            false,
+                            true,
+                            cx,
+                        );
+                        if let Some(editor) = view.editors.get(&tab_id).cloned() {
+                            if valid_slice {
+                                let _ = editor.update(cx, |ed, cx| {
+                                    ed.select_utf8_range(None, hit.bytes.clone(), cx)
+                                });
+                            } else {
+                                view.search.mark_hit_stale(hit.id);
+                                view.status_notice = Some(
+                                    "El archivo cambió en disco antes de navegar; vuelve a buscar."
+                                        .into(),
+                                );
+                            }
+                            window.focus(&editor.read(cx).focus_handle);
+                        }
+                    }
+                    Err(err) => {
+                        view.tabs.cancel_pending_open(&rel);
+                        let msg = describe_service_error(&err).to_string();
+                        view.explorer.last_error = Some(msg.clone());
+                        view.status_notice = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn preview_global_replace(&mut self, cx: &mut Context<Self>) {
+        let replacement = self.search_replace_input.read(cx).text().to_string();
+        let mut open_infos = HashMap::new();
+        for tab in &self.tabs.tabs {
+            let Some(path) = tab.relative_path.as_ref() else {
+                continue;
+            };
+            let Some(ed) = self.editors.get(&tab.id) else {
+                continue;
+            };
+            let model = &ed.read(cx).model;
+            open_infos.insert(
+                crate::search::normalize_rel_key(path),
+                OpenTabSearchInfo {
+                    path: path.clone(),
+                    revision: model.revision(),
+                    is_dirty: model.is_dirty(),
+                    is_read_only: tab.is_read_only_recovery || model.is_read_only(),
+                    is_blocked_by_explorer: self.is_path_blocked_by_explorer_mutation(path),
+                },
+            );
+        }
+        let result = self.search.build_preview(replacement, |path| {
+            open_infos
+                .get(&crate::search::normalize_rel_key(path))
+                .cloned()
+        });
+        match result {
+            Ok(_) => self.search.error = None,
+            Err(msg) => self.search.error = Some(msg),
+        }
+        cx.notify();
+    }
+
+    fn apply_global_replace_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.search.preview.clone() else {
+            return;
+        };
+        if self.search.is_searching {
+            self.status_notice =
+                Some("Espera a que finalice la búsqueda antes de reemplazar.".into());
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.status_notice = Some("No hay workspace abierto.".into());
+            cx.notify();
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+
+        let mut open_applied_files = 0usize;
+        let mut open_applied_hits = 0usize;
+        let mut open_skipped = 0usize;
+        let mut open_errors = Vec::new();
+        let mut disk_targets = Vec::new();
+
+        for file in preview.files {
+            let selected: Vec<_> = file.items.iter().filter(|i| i.selected).cloned().collect();
+            if selected.is_empty() {
+                continue;
+            }
+            if self.is_path_blocked_by_explorer_mutation(&file.path) {
+                open_skipped += selected.len();
+                open_errors.push(format!(
+                    "{}: bloqueado por mutación del explorador.",
+                    file.display_path
+                ));
+                continue;
+            }
+            if let Some(tab_id) = self.tabs.find_by_path(&file.path) {
+                let Some(tab) = self.tabs.tab(tab_id) else {
+                    continue;
+                };
+                if tab.is_read_only_recovery {
+                    open_skipped += selected.len();
+                    continue;
+                }
+                if let Some(editor) = self.editors.get(&tab_id).cloned() {
+                    let applied = editor.update(cx, |ed, cx| {
+                        let current_rev = ed.model.revision();
+                        let text = ed.model.text();
+                        let mut verified = Vec::new();
+                        let mut expected_rev = None;
+                        let mut skipped_here = 0usize;
+                        for item in &selected {
+                            let rev_ok = item.source_revision.is_none_or(|r| r == current_rev);
+                            if item.source_revision.is_some() {
+                                expected_rev = item.source_revision;
+                            }
+                            if rev_ok
+                                && validate_utf8_hit(text, &item.bytes, Some(&item.match_text))
+                            {
+                                verified.push((item.bytes.clone(), item.replacement_text.clone()));
+                            } else {
+                                skipped_here += 1;
+                            }
+                        }
+                        if verified.is_empty() {
+                            return Err(skipped_here);
+                        }
+                        match ed.replace_ranges_bytes(expected_rev, verified, cx) {
+                            Ok(n) => Ok((n, skipped_here)),
+                            Err(_) => Err(selected.len()),
+                        }
+                    });
+                    match applied {
+                        Ok((n, sk)) => {
+                            if n > 0 {
+                                open_applied_files += 1;
+                            }
+                            open_applied_hits += n;
+                            open_skipped += sk;
+                        }
+                        Err(sk) => {
+                            open_skipped += sk;
+                            open_errors.push(format!(
+                                "{}: la revisión cambió o el rango UTF-8 quedó obsoleto.",
+                                file.display_path
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
+            disk_targets.push(file);
+        }
+
+        self.search.preview = None;
+        if disk_targets.is_empty() {
+            let mut summary = format!(
+                "Reemplazadas {open_applied_hits} coincidencias en {open_applied_files} pestaña(s) abierta(s)"
+            );
+            if open_skipped > 0 {
+                summary.push_str(&format!(" ({open_skipped} omitida(s)/obsoleta(s))"));
+            }
+            summary.push('.');
+            if let Some(first_err) = open_errors.first() {
+                self.search.error = Some(first_err.clone());
+            }
+            self.search.last_report = Some(summary.clone());
+            self.status_notice = Some(summary);
+            if open_applied_hits > 0 {
+                self.trigger_global_search(cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        let task =
+            cx.background_spawn(
+                async move { apply_disk_replacements(backend.as_ref(), &disk_targets) },
+            );
+        cx.spawn(async move |this, cx| {
+            let disk = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.is_workspace_current(expected_ws) {
+                    return;
+                }
+                let total_files = open_applied_files + disk.applied_files;
+                let total_hits = open_applied_hits + disk.applied_hits;
+                let total_skipped = open_skipped + disk.skipped_stale;
+                let mut report = format!(
+                    "Reemplazo completado: {total_hits} coincidencia(s) en {total_files} archivo(s)"
+                );
+                if total_skipped > 0 {
+                    report.push_str(&format!(" · {total_skipped} omitida(s)/obsoleta(s)"));
+                }
+                report.push('.');
+                if let Some(err) = disk.errors.first().or(open_errors.first()) {
+                    view.search.error = Some(err.clone());
+                } else {
+                    view.search.error = None;
+                }
+                view.search.last_report = Some(report.clone());
+                view.status_notice = Some(report);
+                view.refresh_explorer_dir(PathBuf::new(), cx);
+                view.refresh_quick_open_index(cx);
+                view.trigger_global_search(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_local_find_bar(
+        &mut self,
+        show_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_editor().is_none() {
+            self.open_global_search_panel(window, cx);
+            return;
+        }
+        self.local_search.open = true;
+        if show_replace {
+            self.local_search.show_replace = true;
+        }
+        self.recompute_local_search(false, cx);
+        window.focus(&self.local_find_input.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn recompute_local_search(&mut self, jump_to_match: bool, cx: &mut Context<Self>) {
+        self.local_search.query = self.local_find_input.read(cx).text().to_string();
+        let Some(editor) = self.active_editor().cloned() else {
+            self.local_search.matches.clear();
+            self.local_search.active_idx = None;
+            return;
+        };
+        let (text, rev, cursor) = {
+            let ed = editor.read(cx);
+            (
+                ed.model.text().to_string(),
+                ed.model.revision(),
+                ed.model.selection_range().start,
+            )
+        };
+        self.local_search.recompute(&text, rev, cursor);
+        if jump_to_match
+            && let Some(idx) = self.local_search.active_idx
+            && let Some(range) = self.local_search.matches.get(idx).cloned()
+        {
+            let _ = editor.update(cx, |ed, cx| ed.select_utf8_range(Some(rev), range, cx));
+        }
+    }
+
+    fn step_local_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor().cloned() else {
+            return;
+        };
+        let current_rev = editor.read(cx).model.revision();
+        if self.local_search.revision != Some(current_rev) {
+            self.recompute_local_search(false, cx);
+        }
+        if let Some(range) = self.local_search.step(forward) {
+            let rev = editor.read(cx).model.revision();
+            if editor
+                .update(cx, |ed, cx| ed.select_utf8_range(Some(rev), range, cx))
+                .is_err()
+            {
+                self.recompute_local_search(true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_current_local_match(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor().cloned() else {
+            return;
+        };
+        if editor.read(cx).model.is_read_only() {
+            self.status_notice = Some("Documento de solo lectura.".into());
+            cx.notify();
+            return;
+        }
+        let replacement = self.local_replace_input.read(cx).text().to_string();
+        let current_rev = editor.read(cx).model.revision();
+        if self.local_search.revision != Some(current_rev) {
+            self.recompute_local_search(true, cx);
+            cx.notify();
+            return;
+        }
+        let Some(idx) = self.local_search.active_idx else {
+            return;
+        };
+        let Some(range) = self.local_search.matches.get(idx).cloned() else {
+            return;
+        };
+        let _ = editor.update(cx, |ed, cx| {
+            ed.replace_ranges_bytes(Some(current_rev), vec![(range, replacement)], cx)
+        });
+        self.recompute_local_search(true, cx);
+        cx.notify();
+    }
+
+    fn replace_all_local_matches(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor().cloned() else {
+            return;
+        };
+        if editor.read(cx).model.is_read_only() {
+            self.status_notice = Some("Documento de solo lectura.".into());
+            cx.notify();
+            return;
+        }
+        self.recompute_local_search(false, cx);
+        if self.local_search.matches.is_empty() {
+            return;
+        }
+        let replacement = self.local_replace_input.read(cx).text().to_string();
+        let rev = editor.read(cx).model.revision();
+        let edits: Vec<(std::ops::Range<usize>, String)> = self
+            .local_search
+            .matches
+            .iter()
+            .cloned()
+            .map(|r| (r, replacement.clone()))
+            .collect();
+        let count = editor
+            .update(cx, |ed, cx| ed.replace_ranges_bytes(Some(rev), edits, cx))
+            .unwrap_or(0);
+        self.status_notice = Some(format!(
+            "Reemplazadas {count} coincidencia(s) en el archivo actual."
+        ));
+        self.recompute_local_search(false, cx);
+        cx.notify();
+    }
+
+    fn render_search_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        let file_count = self.search.groups.len();
+        let total_hits = self.search.total_hits;
+        let query_empty = self.search.query.trim().is_empty();
+
+        let controls = div()
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(t.border_subtle.to_gpui())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.trigger_global_search(cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.search_query_input.clone()),
+                    )
+                    .child(self.render_small_button(
+                        "search-case-toggle",
+                        "Aa",
+                        self.search.case_sensitive,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.search.case_sensitive = !this.search.case_sensitive;
+                            this.search.preview = None;
+                            if !this.search_query_input.read(cx).text().is_empty() {
+                                this.trigger_global_search(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(self.render_small_button(
+                        "search-regex-toggle",
+                        ".*",
+                        self.search.regex,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.search.regex = !this.search.regex;
+                            this.search.preview = None;
+                            if !this.search_query_input.read(cx).text().is_empty() {
+                                this.trigger_global_search(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.search_replace_input.clone()),
+                    )
+                    .child(self.render_small_button(
+                        "search-preview-btn",
+                        "Vista previa",
+                        self.search.preview.is_some(),
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.preview_global_replace(cx);
+                        }),
+                    )),
+            )
+            .child(self.search_exclude_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .child(if self.search.is_searching {
+                                format!("Buscando… ({total_hits})")
+                            } else if total_hits == 0 && query_empty {
+                                "Listo para buscar".into()
+                            } else {
+                                format!("{total_hits} en {file_count} archivo(s)")
+                            }),
+                    )
+                    .child(if self.search.is_searching {
+                        self.render_small_button(
+                            "search-stop-btn",
+                            "Detener",
+                            false,
+                            true,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.search.cancel_active();
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        self.render_small_button(
+                            "search-run-btn",
+                            "Buscar",
+                            true,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.trigger_global_search(cx);
+                            }),
+                        )
+                    }),
+            )
+            .when(self.search.truncated || self.search.skipped > 0, |col| {
+                col.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.status_warning.to_gpui())
+                        .child(format!(
+                            "{}{}",
+                            if self.search.truncated {
+                                "Resultados truncados por límite · "
+                            } else {
+                                ""
+                            },
+                            if self.search.skipped > 0 {
+                                format!("{} archivo(s) omitido(s)", self.search.skipped)
+                            } else {
+                                "alcance parcial".into()
+                            }
+                        )),
+                )
+            })
+            .when_some(self.search.error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .p(px(6.))
+                        .rounded(px(4.))
+                        .bg(t.bg_subtle.to_gpui())
+                        .border_1()
+                        .border_color(t.status_danger.to_gpui())
+                        .text_size(px(11.))
+                        .text_color(t.status_danger.to_gpui())
+                        .child(err),
+                )
+            })
+            .when_some(self.search.last_report.clone(), |col, rep| {
+                col.child(
+                    div()
+                        .p(px(6.))
+                        .rounded(px(4.))
+                        .bg(t.bg_subtle.to_gpui())
+                        .border_1()
+                        .border_color(t.accent_primary.to_gpui())
+                        .text_size(px(11.))
+                        .text_color(t.fg_primary.to_gpui())
+                        .child(rep),
+                )
+            });
+
+        let content = if let Some(preview) = &self.search.preview {
+            self.render_search_preview(preview, cx)
+        } else {
+            let mut results = div()
+                .id("search-results-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .py(px(4.));
+
+            if self.search.groups.is_empty() {
+                results = results.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .text_size(px(11.))
+                        .text_color(t.fg_muted.to_gpui())
+                        .child(if self.backend.is_none() {
+                            "Abre un workspace para buscar en sus archivos."
+                        } else if self.search.is_searching {
+                            "Recorriendo archivos del workspace…"
+                        } else {
+                            "Sin resultados activos. Pulsa Buscar o Enter."
+                        }),
+                );
+            } else {
+                for (g_idx, group) in self.search.groups.iter().enumerate() {
+                    let count = group.hits.len();
+                    let from_open = group.hits.first().is_some_and(|h| h.from_open_buffer);
+                    let chevron = if group.collapsed {
+                        "icons/chevron-right.svg"
+                    } else {
+                        "icons/chevron-down.svg"
+                    };
+                    results = results.child(
+                        div()
+                            .id(("search-file-group", g_idx))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                    this.search.toggle_group_collapsed(g_idx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        svg()
+                                            .path(chevron)
+                                            .size(px(12.))
+                                            .text_color(t.fg_muted.to_gpui()),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path(icon_for_filename(&group.display_path))
+                                            .size(px(13.))
+                                            .text_color(t.fg_secondary.to_gpui()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(t.fg_primary.to_gpui())
+                                            .child(SharedString::from(group.display_path.clone())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(t.bg_subtle.to_gpui())
+                                    .text_size(px(10.))
+                                    .text_color(if from_open {
+                                        t.accent_primary.to_gpui()
+                                    } else {
+                                        t.fg_secondary.to_gpui()
+                                    })
+                                    .child(if from_open {
+                                        format!("{count} · abierto")
+                                    } else {
+                                        count.to_string()
+                                    }),
+                            ),
+                    );
+
+                    if !group.collapsed {
+                        for (h_idx, hit) in group.hits.iter().enumerate() {
+                            let hit_clone = hit.clone();
+                            let snippet = if validate_utf8_hit(
+                                &hit.line_preview,
+                                &hit.line_match_range,
+                                None,
+                            ) {
+                                let pre = &hit.line_preview[..hit.line_match_range.start];
+                                let mid = &hit.line_preview[hit.line_match_range.clone()];
+                                let post = &hit.line_preview[hit.line_match_range.end..];
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_row()
+                                    .overflow_hidden()
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .text_color(t.fg_secondary.to_gpui())
+                                            .child(SharedString::from(pre.to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(2.))
+                                            .rounded(px(2.))
+                                            .bg(t.bg_selection.to_gpui())
+                                            .text_color(t.accent_primary.to_gpui())
+                                            .child(SharedString::from(mid.to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.fg_secondary.to_gpui())
+                                            .child(SharedString::from(post.to_string())),
+                                    )
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.))
+                                    .text_color(t.fg_secondary.to_gpui())
+                                    .child(SharedString::from(hit.line_preview.clone()))
+                            };
+
+                            results = results.child(
+                                div()
+                                    .id(("search-hit", (g_idx << 16) + h_idx))
+                                    .pl(px(24.))
+                                    .pr(px(8.))
+                                    .py(px(3.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                                            this.navigate_to_search_hit(hit_clone.clone(), w, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(if hit.stale {
+                                                t.status_warning.to_gpui()
+                                            } else {
+                                                t.fg_muted.to_gpui()
+                                            })
+                                            .child(if hit.stale {
+                                                format!("L{} [obsoleto]", hit.line)
+                                            } else {
+                                                format!("L{}:{}", hit.line, hit.col)
+                                            }),
+                                    )
+                                    .child(snippet),
+                            );
+                        }
+                    }
+                }
+            }
+            results.into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(controls)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_search_preview(
+        &self,
+        preview: &ReplacePreview,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.theme.tokens;
+        let selected = preview.selected_count();
+        let total = preview.total_items();
+
+        let mut list = div()
+            .id("search-preview-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(4.));
+
+        for (f_idx, file) in preview.files.iter().enumerate() {
+            let file_tag = if file.read_only {
+                " [Solo lectura]"
+            } else if file.blocked_by_explorer {
+                " [Bloqueado]"
+            } else if file.from_open_buffer {
+                " [Abierto]"
+            } else {
+                ""
+            };
+            list = list.child(
+                div()
+                    .id(("preview-file", f_idx))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .bg(t.bg_subtle.to_gpui())
+                    .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                            this.search.toggle_preview_file(f_idx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(if file.is_editable() {
+                                t.fg_primary.to_gpui()
+                            } else {
+                                t.status_warning.to_gpui()
+                            })
+                            .child(format!("{}{}", file.display_path, file_tag)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .child(format!(
+                                "{}/{}",
+                                file.items.iter().filter(|i| i.selected).count(),
+                                file.items.len()
+                            )),
+                    ),
+            );
+
+            for (i_idx, item) in file.items.iter().enumerate() {
+                let mark = if !file.is_editable() {
+                    "[—]"
+                } else if item.selected {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                list = list.child(
+                    div()
+                        .id(("preview-item", (f_idx << 16) + i_idx))
+                        .pl(px(16.))
+                        .pr(px(8.))
+                        .py(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .border_b_1()
+                        .border_color(t.border_subtle.to_gpui())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                this.search.toggle_preview_item(f_idx, i_idx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(10.))
+                                .text_color(t.fg_muted.to_gpui())
+                                .child(mark)
+                                .child(format!("L{}:{}", item.line, item.col)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.status_danger.to_gpui())
+                                .truncate()
+                                .child(format!("- {}", item.before_line)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.accent_primary.to_gpui())
+                                .truncate()
+                                .child(format!("+ {}", item.after_line)),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .bg(t.bg_subtle.to_gpui())
+                    .border_b_1()
+                    .border_color(t.border_subtle.to_gpui())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.fg_primary.to_gpui())
+                            .child(format!("Vista previa: {selected}/{total}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .child(self.render_small_button(
+                                "preview-cancel",
+                                "Cancelar",
+                                false,
+                                false,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                    this.search.preview = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.render_small_button(
+                                "preview-apply",
+                                format!("Aplicar ({selected})"),
+                                selected > 0,
+                                false,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                    this.apply_global_replace_preview(cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_local_find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        let total = self.local_search.matches.len();
+        let counter = match self.local_search.active_idx {
+            Some(idx) if total > 0 => format!("{}/{}", idx + 1, total),
+            _ => "0/0".to_string(),
+        };
+
+        div()
+            .id("local-find-bar")
+            .px(px(10.))
+            .py(px(6.))
+            .bg(t.bg_surface.to_gpui())
+            .border_b_1()
+            .border_color(t.border_subtle.to_gpui())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" {
+                    this.step_local_search(!ev.keystroke.modifiers.shift, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.render_small_button(
+                        "local-replace-toggle",
+                        if self.local_search.show_replace {
+                            "v"
+                        } else {
+                            ">"
+                        },
+                        self.local_search.show_replace,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.local_search.show_replace = !this.local_search.show_replace;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(220.)).child(self.local_find_input.clone()))
+                    .child(self.render_small_button(
+                        "local-case-toggle",
+                        "Aa",
+                        self.local_search.case_sensitive,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.local_search.case_sensitive = !this.local_search.case_sensitive;
+                            this.recompute_local_search(true, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .min_w(px(44.))
+                            .text_size(px(11.))
+                            .text_color(t.fg_muted.to_gpui())
+                            .child(counter),
+                    )
+                    .child(self.render_small_button(
+                        "local-prev-btn",
+                        "Anterior",
+                        false,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.step_local_search(false, cx);
+                        }),
+                    ))
+                    .child(self.render_small_button(
+                        "local-next-btn",
+                        "Siguiente",
+                        false,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.step_local_search(true, cx);
+                        }),
+                    ))
+                    .child(self.render_small_button(
+                        "local-close-btn",
+                        "Cerrar",
+                        false,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, w, cx| {
+                            this.local_search.open = false;
+                            this.state.focus_zone = FocusZone::EditorArea;
+                            if let Some(ed) = this.active_editor() {
+                                w.focus(&ed.read(cx).focus_handle);
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .when(self.local_search.show_replace, |col| {
+                col.child(
+                    div()
+                        .pl(px(26.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().w(px(220.)).child(self.local_replace_input.clone()))
+                        .child(self.render_small_button(
+                            "local-replace-one",
+                            "Reemplazar",
+                            false,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.replace_current_local_match(cx);
+                            }),
+                        ))
+                        .child(self.render_small_button(
+                            "local-replace-all",
+                            "Reemplazar todo",
+                            true,
+                            false,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.replace_all_local_matches(cx);
+                            }),
+                        )),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_explorer_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3841,6 +5330,10 @@ impl NexoShellView {
             .and_then(|tab| self.render_document_banner(tab, cx))
         {
             frame = frame.child(banner);
+        }
+
+        if self.local_search.open && active_editor.is_some() {
+            frame = frame.child(self.render_local_find_bar(cx));
         }
 
         let viewport = match active_editor {
@@ -6701,6 +8194,11 @@ impl Render for NexoShellView {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_open_quick_open))
             .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_open_global_search))
+            .on_action(cx.listener(Self::on_open_local_find))
+            .on_action(cx.listener(Self::on_open_local_replace))
+            .on_action(cx.listener(Self::on_find_next_match))
+            .on_action(cx.listener(Self::on_find_prev_match))
             .on_action(cx.listener(Self::on_reload_active))
             .on_action(cx.listener(Self::on_save_active))
             .on_action(cx.listener(Self::on_close_active_tab))
@@ -6800,6 +8298,11 @@ fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("ctrl-p", OpenQuickOpen, None),
         KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
         KeyBinding::new("f1", OpenCommandPalette, None),
+        KeyBinding::new("ctrl-shift-f", OpenGlobalSearch, None),
+        KeyBinding::new("ctrl-f", OpenLocalFind, None),
+        KeyBinding::new("ctrl-h", OpenLocalReplace, None),
+        KeyBinding::new("f3", FindNextMatch, None),
+        KeyBinding::new("shift-f3", FindPrevMatch, None),
         KeyBinding::new("ctrl-s", SaveActiveFile, None),
         KeyBinding::new("ctrl-w", CloseActiveTab, None),
         KeyBinding::new("ctrl-tab", NextDocumentTab, None),
@@ -7989,5 +9492,299 @@ mod tests {
                 "{id:?}: open-project error banner on subtle surface"
             );
         }
+    }
+
+    #[test]
+    fn gpui_global_search_navigate_preview_and_replace_flow() {
+        let backend = Arc::new(InMemoryWorkspaceBackend::empty("angular-ws"));
+        backend.insert_file(
+            "src/app/app.component.ts",
+            "export const label = 'café';\r\n",
+        );
+        backend.insert_file("src/app/app.component.html", "<span>café ☕</span>\n");
+        backend.insert_file("src/app/app.component.css", "/* café */\n");
+        backend.insert_file("node_modules/ignored/index.ts", "const ignored = 'café';\n");
+
+        let result_slot: Arc<Mutex<Option<(String, String, bool)>>> = Arc::new(Mutex::new(None));
+        let result_capture = Arc::clone(&result_slot);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.initial_backend = Some(backend.clone());
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(view.clone());
+                            view
+                        },
+                    )
+                    .expect("open offscreen shell window");
+
+                let view = view_slot.lock().unwrap().take().expect("view created");
+                let any_window: gpui::AnyWindowHandle = window.into();
+                let _ = window.update(cx, |shell, window, cx| {
+                    shell.open_global_search_panel(window, cx);
+                    shell.open_workspace_file(
+                        PathBuf::from("src/app/app.component.ts"),
+                        false,
+                        true,
+                        cx,
+                    );
+                    shell
+                        .search_query_input
+                        .update(cx, |inp, cx| inp.set_text("café", false, cx));
+                });
+                let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+
+                let async_backend = Arc::clone(&backend);
+                cx.spawn(async move |cx| {
+                    // Wait briefly for initial open_workspace_file read to finish.
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let opened = cx
+                            .update(|cx| {
+                                view.read(cx)
+                                    .tabs
+                                    .find_by_path(Path::new("src/app/app.component.ts"))
+                                    .is_some()
+                            })
+                            .unwrap_or(false);
+                        if opened {
+                            break;
+                        }
+                    }
+
+                    // Trigger global search while open buffer is dirty (`café` present twice in tab).
+                    let _ = window.update(cx, |shell, _, cx| {
+                        if let Some(tab_id) = shell
+                            .tabs
+                            .find_by_path(Path::new("src/app/app.component.ts"))
+                            && let Some(ed) = shell.editors.get(&tab_id).cloned()
+                        {
+                            ed.update(cx, |ed, cx| {
+                                let end = ed.model.len_bytes();
+                                let _ = ed.replace_ranges_bytes(
+                                    None,
+                                    vec![(end..end, "// café\r\n".into())],
+                                    cx,
+                                );
+                            });
+                        }
+                        shell.trigger_global_search(cx);
+                    });
+                    let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let done = cx
+                            .update(|cx| {
+                                !view.read(cx).search.is_searching
+                                    && view.read(cx).search.total_hits >= 4
+                            })
+                            .unwrap_or(false);
+                        if done {
+                            break;
+                        }
+                    }
+
+                    // Navigate to HTML hit (disk file), check selection, then check stale rejection.
+                    let html_hit = cx
+                        .update(|cx| {
+                            let shell = view.read(cx);
+                            assert_eq!(
+                                shell.search.total_hits, 4,
+                                "2 open TS + 1 HTML + 1 CSS, node_modules excluded"
+                            );
+                            shell
+                                .search
+                                .groups
+                                .iter()
+                                .find(|g| g.display_path.ends_with(".html"))
+                                .and_then(|g| g.hits.first().cloned())
+                                .expect("html hit")
+                        })
+                        .expect("extract html hit");
+
+                    let _ = window.update(cx, |shell, window, cx| {
+                        shell.navigate_to_search_hit(html_hit.clone(), window, cx);
+                    });
+
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let html_open = cx
+                            .update(|cx| {
+                                view.read(cx)
+                                    .tabs
+                                    .find_by_path(Path::new("src/app/app.component.html"))
+                                    .is_some()
+                            })
+                            .unwrap_or(false);
+                        if html_open {
+                            break;
+                        }
+                    }
+
+                    let _ = window.update(cx, |shell, window, cx| {
+                        let html_id = shell
+                            .tabs
+                            .find_by_path(Path::new("src/app/app.component.html"))
+                            .expect("html tab opened");
+                        let ed = shell.editors.get(&html_id).unwrap().read(cx);
+                        let sel = ed.model.selection_range();
+                        assert_eq!(ed.model.text().get(sel), Some("café"));
+
+                        // Stale check: mutate TS tab then navigate with previous revision hit -> rejected cleanly.
+                        let ts_hit = shell
+                            .search
+                            .groups
+                            .iter()
+                            .find(|g| g.display_path.ends_with(".ts"))
+                            .and_then(|g| g.hits.first().cloned())
+                            .expect("ts hit");
+                        let ts_id = shell
+                            .tabs
+                            .find_by_path(Path::new("src/app/app.component.ts"))
+                            .unwrap();
+                        let ts_ed = shell.editors.get(&ts_id).unwrap().clone();
+                        ts_ed.update(cx, |ed, cx| {
+                            let _ =
+                                ed.replace_ranges_bytes(None, vec![(0..0, "// edit\n".into())], cx);
+                        });
+                        shell.navigate_to_search_hit(ts_hit.clone(), window, cx);
+                        let marked_stale = shell
+                            .search
+                            .groups
+                            .iter()
+                            .flat_map(|g| g.hits.iter())
+                            .find(|h| h.id == ts_hit.id)
+                            .is_some_and(|h| h.stale);
+                        assert!(marked_stale);
+                        let _ = ts_ed.update(cx, |ed, cx| {
+                            let res = ed.model.undo();
+                            cx.notify();
+                            res
+                        });
+                    });
+                    let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+
+                    // Preview & apply replacement across open tabs (TS+HTML) and closed disk file (CSS).
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.trigger_global_search(cx);
+                    });
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let done = cx
+                            .update(|cx| {
+                                !view.read(cx).search.is_searching
+                                    && view.read(cx).search.total_hits == 4
+                            })
+                            .unwrap_or(false);
+                        if done {
+                            break;
+                        }
+                    }
+                    let _ = window.update(cx, |shell, window, cx| {
+                        shell
+                            .search_replace_input
+                            .update(cx, |inp, cx| inp.set_text("latte", false, cx));
+                        shell.preview_global_replace(cx);
+                        assert!(
+                            shell
+                                .search
+                                .preview
+                                .as_ref()
+                                .is_some_and(|p| p.selected_count() == 4)
+                        );
+                        shell.apply_global_replace_preview(cx);
+                        shell.open_local_find_bar(true, window, cx);
+                    });
+                    let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let replaced = cx
+                            .update(|cx| view.read(cx).search.last_report.is_some())
+                            .unwrap_or(false);
+                        if replaced {
+                            break;
+                        }
+                    }
+
+                    // Verify atomic undo restores multiple replacements inside open TS tab in 1 step.
+                    let ts_after_and_undo = cx
+                        .update(|cx| {
+                            let shell = view.read(cx);
+                            let html_id = shell
+                                .tabs
+                                .find_by_path(Path::new("src/app/app.component.html"))
+                                .unwrap();
+                            let html_open_text =
+                                shell.editors[&html_id].read(cx).model.text().to_string();
+                            let ts_id = shell
+                                .tabs
+                                .find_by_path(Path::new("src/app/app.component.ts"))
+                                .unwrap();
+                            (ts_id, html_open_text)
+                        })
+                        .unwrap();
+
+                    let ts_undo_ok = window
+                        .update(cx, |shell, _, cx| {
+                            let ed = shell.editors.get(&ts_after_and_undo.0).unwrap().clone();
+                            ed.update(cx, |ed, cx| {
+                                let replaced_text = ed.model.text().to_string();
+                                assert!(replaced_text.contains("latte"));
+                                assert!(!replaced_text.contains("café"));
+                                assert!(ed.model.undo().unwrap());
+                                let undone = ed.model.text().to_string();
+                                cx.notify();
+                                undone == "export const label = 'café';\r\n// café\r\n"
+                            })
+                        })
+                        .unwrap_or(false);
+
+                    let css_disk = async_backend
+                        .read(Path::new("src/app/app.component.css"))
+                        .unwrap()
+                        .text;
+                    *result_capture.lock().unwrap() =
+                        Some((ts_after_and_undo.1, css_disk, ts_undo_ok));
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        assert_eq!(
+            result_slot.lock().unwrap().as_ref(),
+            Some(&(
+                "<span>latte ☕</span>\n".to_string(),
+                "/* latte */\n".to_string(),
+                true
+            ))
+        );
     }
 }

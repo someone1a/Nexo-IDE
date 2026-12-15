@@ -334,6 +334,36 @@ impl EditorModel {
         self.preferred_grapheme_col = None;
     }
 
+    /// Returns `true` when `range` is ordered, within bounds, and lies on UTF-8 boundaries.
+    pub fn validate_utf8_range(&self, range: &Range<usize>) -> bool {
+        range.start <= range.end
+            && range.end <= self.snapshot.len()
+            && self.snapshot.is_char_boundary(range.start)
+            && self.snapshot.is_char_boundary(range.end)
+    }
+
+    /// Selects an exact UTF-8 byte range after verifying `expected_revision` (when supplied)
+    /// and valid scalar boundaries without silently snapping stale offsets.
+    pub fn select_utf8_range(
+        &mut self,
+        expected_revision: Option<Revision>,
+        range: Range<usize>,
+    ) -> Result<(), ServiceError> {
+        if let Some(expected) = expected_revision {
+            let actual = self.history.revision();
+            if actual != expected {
+                return Err(ServiceError::StaleRevision { actual });
+            }
+        }
+        if !self.validate_utf8_range(&range) {
+            return Err(ServiceError::InvalidRange);
+        }
+        self.anchor = range.start;
+        self.head = range.end;
+        self.preferred_grapheme_col = None;
+        Ok(())
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.head = self.snapshot.len();
@@ -632,6 +662,54 @@ impl EditorModel {
         }
         self.commit_provisional_if_active()?;
         self.replace_range_bytes_committed(range, replacement)
+    }
+
+    /// Atomically applies multiple verified non-overlapping UTF-8 byte edits in one undoable
+    /// transaction. When `expected_revision` is provided, rejects stale document versions.
+    pub fn replace_ranges_bytes(
+        &mut self,
+        expected_revision: Option<Revision>,
+        mut replacements: Vec<(Range<usize>, String)>,
+    ) -> Result<usize, ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        self.commit_provisional_if_active()?;
+        let actual = self.history.revision();
+        if let Some(expected) = expected_revision
+            && actual != expected
+        {
+            return Err(ServiceError::StaleRevision { actual });
+        }
+        if replacements.is_empty() {
+            return Ok(0);
+        }
+        for (range, _) in &replacements {
+            if !self.validate_utf8_range(range) {
+                return Err(ServiceError::InvalidRange);
+            }
+        }
+        replacements.sort_by(|(a, _), (b, _)| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+        for pair in replacements.windows(2) {
+            if pair[0].0.end > pair[1].0.start {
+                return Err(ServiceError::InvalidRange);
+            }
+        }
+        replacements.reverse();
+        let edits: Vec<Edit> = replacements
+            .iter()
+            .map(|(range, replacement)| Edit {
+                range: TextRange(range.clone()),
+                replacement: replacement.clone(),
+            })
+            .collect();
+        let next_rev = self.history.apply_transaction(actual, &edits)?;
+        self.marked_range = None;
+        self.provisional = None;
+        self.sync_snapshot();
+        self.clamp_selection();
+        self.record_syntax_snapshot(next_rev.0);
+        Ok(edits.len())
     }
 
     fn replace_range_bytes_committed(
