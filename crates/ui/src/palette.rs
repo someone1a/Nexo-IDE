@@ -33,6 +33,9 @@ pub enum IdeCommandId {
     CycleTheme,
     SetTheme(ThemeId),
     NextConflictTab,
+    FormatDocument,
+    CycleFormatProvider,
+    ToggleFormatOnSave,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +153,24 @@ pub const IDE_COMMANDS: &[IdeCommandSpec] = &[
         id: IdeCommandId::SetTheme(ThemeId::HighContrast),
         category: "Tema",
         label: "Usar tema Nexo High Contrast",
+        shortcut: "",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::FormatDocument,
+        category: "Formato",
+        label: "Dar formato al documento",
+        shortcut: "Shift+Alt+F",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::CycleFormatProvider,
+        category: "Formato",
+        label: "Cambiar proveedor de formato (Prettier / Biome)",
+        shortcut: "",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::ToggleFormatOnSave,
+        category: "Formato",
+        label: "Alternar Format on Save",
         shortcut: "",
     },
 ];

@@ -16,9 +16,11 @@ use gpui::{
     actions, deferred, div, prelude::*, px, size, svg,
 };
 use nexo_contracts::explorer::{ExplorerChange, ExplorerEntryKind};
-use nexo_contracts::formatter::FormatterService;
+use nexo_contracts::formatter::{
+    FormatError, FormatLanguage, FormatProviderId, FormatRequest, FormatVersion, FormatterService,
+};
 use nexo_contracts::recent::RecentWorkspaceService;
-use nexo_contracts::{Revision, WorkspaceId};
+use nexo_contracts::{DocumentId, Revision, WorkspaceId};
 
 use crate::assets::{NexoAssets, icon_for_filename};
 use crate::explorer::{
@@ -32,6 +34,10 @@ use crate::explorer_mutations_ui::{
     describe_explorer_mutation_error, execute_explorer_mutation_batch,
     format_explorer_batch_error_message, locks_path_or_case_ambiguous,
     take_explorer_mutation_on_completion, validate_explorer_input,
+};
+use crate::formatter_ui::{
+    FormatterApprovalStage, FormatterUiState, describe_format_error, format_sha256_hex,
+    provider_label,
 };
 use crate::gpui_editor::{EditorView, bind_editor_keys};
 use crate::palette::{
@@ -74,6 +80,7 @@ actions!(
         FindNextMatch,
         FindPrevMatch,
         SaveActiveFile,
+        FormatDocument,
         ReloadActiveFile,
         CloseActiveTab,
         NextDocumentTab,
@@ -1022,7 +1029,13 @@ pub struct NexoShellView {
     open_workspace_cb: Option<WorkspaceOpenCallback>,
     persist_state_cb: Option<StatePersistCallback>,
     terminal: Option<Entity<crate::gpui_terminal::TerminalPanelView>>,
+    workspace_root: Option<PathBuf>,
     formatter: Option<Arc<dyn FormatterService>>,
+    formatter_ui: FormatterUiState,
+    fmt_input_a: Entity<NexoTextInput>,
+    fmt_input_b: Entity<NexoTextInput>,
+    fmt_input_c: Entity<NexoTextInput>,
+    fmt_input_ver: Entity<NexoTextInput>,
     recent_workspaces: Option<Arc<dyn RecentWorkspaceService>>,
     on_workspace_accepted: Option<WorkspaceAcceptedCallback>,
     empty_workspace_notice: Option<String>,
@@ -1100,6 +1113,7 @@ impl NexoShellView {
         }
         let theme = Theme::builtin(state.theme_id);
         let handles = ZoneFocusHandles::new(cx);
+        let workspace_root = config.terminal_root.clone();
         let terminal = config.terminal.map(|service| {
             cx.new(|cx| {
                 crate::gpui_terminal::TerminalPanelView::new(
@@ -1176,6 +1190,53 @@ impl NexoShellView {
             cx.notify();
         })
         .detach();
+        let fmt_input_a =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Ruta ejecutable (Node o Biome)…", cx));
+        let fmt_input_b =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Ruta CLI de Prettier…", cx));
+        let fmt_input_c =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Ruta package.json de Prettier…", cx));
+        let fmt_input_ver =
+            cx.new(|cx| NexoTextInput::new(theme.clone(), "Versión (ej. 3.6.2)…", cx));
+        cx.observe(&fmt_input_a, |this: &mut Self, inp, cx| {
+            let txt = inp.read(cx).text().to_string();
+            if let Some(m) = this.formatter_ui.approval_modal.as_mut() {
+                match m.provider {
+                    FormatProviderId::Prettier => m.node_path = txt,
+                    FormatProviderId::Biome => m.biome_path = txt,
+                }
+                m.error = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&fmt_input_b, |this: &mut Self, inp, cx| {
+            let txt = inp.read(cx).text().to_string();
+            if let Some(m) = this.formatter_ui.approval_modal.as_mut() {
+                m.cli_path = txt;
+                m.error = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&fmt_input_c, |this: &mut Self, inp, cx| {
+            let txt = inp.read(cx).text().to_string();
+            if let Some(m) = this.formatter_ui.approval_modal.as_mut() {
+                m.package_path = txt;
+                m.error = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&fmt_input_ver, |this: &mut Self, inp, cx| {
+            let txt = inp.read(cx).text().to_string();
+            if let Some(m) = this.formatter_ui.approval_modal.as_mut() {
+                m.version_input = txt;
+                m.error = None;
+            }
+            cx.notify();
+        })
+        .detach();
         let initial_name = config
             .initial_backend
             .as_ref()
@@ -1203,7 +1264,13 @@ impl NexoShellView {
             open_workspace_cb: config.open_workspace,
             persist_state_cb: config.on_persist_state,
             terminal,
+            workspace_root,
             formatter: config.formatter,
+            formatter_ui: FormatterUiState::default(),
+            fmt_input_a,
+            fmt_input_b,
+            fmt_input_c,
+            fmt_input_ver,
             recent_workspaces: config.recent_workspaces,
             on_workspace_accepted: config.on_workspace_accepted,
             empty_workspace_notice: empty_notice.clone(),
@@ -1305,6 +1372,14 @@ impl NexoShellView {
         }
         self.explorer_input
             .update(cx, |inp, cx| inp.set_theme(next_theme.clone(), cx));
+        for inp in [
+            &self.fmt_input_a,
+            &self.fmt_input_b,
+            &self.fmt_input_c,
+            &self.fmt_input_ver,
+        ] {
+            inp.update(cx, |i, cx| i.set_theme(next_theme.clone(), cx));
+        }
         for input in [
             &self.search_query_input,
             &self.search_replace_input,
@@ -2027,6 +2102,29 @@ impl NexoShellView {
     }
 
     fn save_tab(&mut self, tab_id: TabId, close_after: bool, cx: &mut Context<Self>) {
+        if self.formatter_ui.format_on_save
+            && !close_after
+            && self.formatter.is_some()
+            && !self.formatter_ui.is_formatting()
+            && self.tabs.tab(tab_id).is_some_and(|t| {
+                !t.is_read_only_recovery && {
+                    let name = t
+                        .relative_path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&t.title);
+                    FormatLanguage::from_filename(name).is_some()
+                }
+            })
+        {
+            self.request_format_tab(tab_id, true, close_after, cx);
+            return;
+        }
+        self.save_tab_direct(tab_id, close_after, cx);
+    }
+
+    fn save_tab_direct(&mut self, tab_id: TabId, close_after: bool, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             self.status_notice = Some("No hay workspace abierto.".into());
             cx.notify();
@@ -2567,6 +2665,8 @@ impl NexoShellView {
         let ws_name = loaded.backend.workspace_name().to_string();
         let ws_id = loaded.backend.workspace_id();
         self.backend = Some(loaded.backend);
+        self.workspace_root = Some(loaded.canonical_root.clone());
+        self.formatter_ui.cancel_for_workspace_switch();
         self.persist_state_cb = loaded.on_persist_state;
         self.tabs = TabManager::new();
         self.editors.clear();
@@ -2681,6 +2781,28 @@ impl NexoShellView {
             IdeCommandId::CycleTheme => self.cycle_theme(cx),
             IdeCommandId::SetTheme(theme_id) => self.apply_theme_id(theme_id, true, cx),
             IdeCommandId::NextConflictTab => self.focus_next_alert_tab(window, cx),
+            IdeCommandId::FormatDocument => {
+                if let Some(id) = self.tabs.active {
+                    self.request_format_tab(id, false, false, cx);
+                } else {
+                    self.status_notice = Some("No hay pestaña activa para formatear.".into());
+                }
+            }
+            IdeCommandId::CycleFormatProvider => {
+                let next = self.formatter_ui.toggle_provider();
+                self.status_notice = Some(format!(
+                    "Proveedor de formato activo: {}.",
+                    provider_label(next)
+                ));
+            }
+            IdeCommandId::ToggleFormatOnSave => {
+                self.formatter_ui.format_on_save = !self.formatter_ui.format_on_save;
+                self.status_notice = Some(if self.formatter_ui.format_on_save {
+                    "Format on Save activado.".into()
+                } else {
+                    "Format on Save desactivado.".into()
+                });
+            }
         }
         self.focus_active_zone(window, cx);
         cx.notify();
@@ -2842,6 +2964,16 @@ impl NexoShellView {
         }
     }
 
+    fn on_format_document(&mut self, _: &FormatDocument, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.active {
+            self.request_format_tab(id, false, false, cx);
+        } else {
+            self.status_notice =
+                Some("Abre un archivo HTML, Angular, CSS, JS o TS para formatear.".into());
+            cx.notify();
+        }
+    }
+
     fn on_close_active_tab(&mut self, _: &CloseActiveTab, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.tabs.active {
             self.request_close_tab(id, cx);
@@ -2890,6 +3022,15 @@ impl NexoShellView {
         }
         if self.exit_coord.prompt.take().is_some() {
             self.exit_coord.save_all_pending = false;
+            closed = true;
+        }
+        if let Some(modal) = &self.formatter_ui.approval_modal
+            && !matches!(
+                modal.stage,
+                FormatterApprovalStage::Inspecting | FormatterApprovalStage::Approving
+            )
+        {
+            self.formatter_ui.approval_modal = None;
             closed = true;
         }
         if !closed && self.local_search.open {
@@ -3518,6 +3659,7 @@ impl NexoShellView {
                         ));
                     }
                     col.child(theme_box)
+                        .child(self.render_formatter_settings(cx))
                 })
                 .child(
                     div()
@@ -6440,6 +6582,7 @@ impl NexoShellView {
                     .child(format!("Ln {ln}, Col {col}"))
                     .child(eol)
                     .child("UTF-8")
+                    .child(self.render_formatter_status_pill(cx))
                     .child(dirty_label)
                     .child(format!("DPI {:.0}%", scale * 100.0))
                     .child(
@@ -8009,6 +8152,620 @@ impl NexoShellView {
         }
     }
 
+    fn request_format_tab(
+        &mut self,
+        tab_id: TabId,
+        save_after: bool,
+        close_after_save: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.formatter.clone() else {
+            let msg = "No hay proveedor de formato configurado (Prettier/Biome).".to_string();
+            self.formatter_ui.last_error = Some(msg.clone());
+            self.status_notice = Some(msg);
+            if save_after {
+                self.save_tab_direct(tab_id, close_after_save, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        };
+
+        let Some(tab) = self.tabs.tab(tab_id).cloned() else {
+            return;
+        };
+        if tab.is_read_only_recovery {
+            let msg =
+                "No se puede formatear una copia de recuperación de solo lectura.".to_string();
+            self.formatter_ui.last_error = Some(msg.clone());
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        }
+        if let Some(rel) = tab.relative_path.as_ref()
+            && self.is_path_blocked_by_explorer_mutation(rel)
+        {
+            self.status_notice =
+                Some("Hay una mutación del explorador en curso sobre ese archivo.".into());
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self.editors.get(&tab_id).cloned() else {
+            return;
+        };
+
+        let file_name = tab
+            .relative_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(&tab.title);
+        let Some(language) = FormatLanguage::from_filename(file_name) else {
+            let msg = describe_format_error(&FormatError::UnsupportedLanguage);
+            self.formatter_ui.last_error = Some(msg.clone());
+            self.status_notice = Some(msg);
+            if save_after {
+                self.save_tab_direct(tab_id, close_after_save, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        };
+
+        let (revision, text, active_ime, read_only) = editor.read_with(cx, |ed, _| {
+            (
+                ed.model.revision(),
+                Arc::<str>::from(ed.model.text()),
+                ed.model.has_active_ime(),
+                ed.model.is_read_only(),
+            )
+        });
+        if read_only {
+            self.status_notice = Some("Documento de solo lectura.".into());
+            cx.notify();
+            return;
+        }
+        if active_ime {
+            self.status_notice =
+                Some("Finaliza la composición IME activa antes de formatear.".into());
+            cx.notify();
+            return;
+        }
+
+        let workspace_id = self.backend.as_ref().map(|b| b.workspace_id());
+        let job = match self.formatter_ui.begin_request(
+            tab_id,
+            self.workspace_epoch,
+            workspace_id,
+            tab.model_generation,
+            revision,
+            save_after,
+            close_after_save,
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                let msg = describe_format_error(&err);
+                self.formatter_ui.last_error = Some(msg.clone());
+                self.status_notice = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        let label = provider_label(job.provider);
+        self.status_notice = Some(format!("Formateando con {label}…"));
+        cx.notify();
+
+        let request = FormatRequest {
+            version: job.version,
+            language,
+            text,
+            workspace_root: self.workspace_root.clone(),
+        };
+        let provider = job.provider;
+        let expected_ws_epoch = self.workspace_epoch;
+        let task = cx.background_spawn(async move {
+            let handle = service.submit(provider, request)?;
+            handle.wait()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.formatter_ui.finish_job(&job, expected_ws_epoch) {
+                    return;
+                }
+                let current_ws = view.backend.as_ref().map(|b| b.workspace_id());
+                let current_tab = view.tabs.tab(job.tab_id).cloned();
+                let current_ed = view.editors.get(&job.tab_id).cloned();
+                let (Some(cur_tab), Some(cur_ed)) = (current_tab, current_ed) else {
+                    view.formatter_ui.last_error = Some(describe_format_error(&FormatError::Stale));
+                    view.status_notice = view.formatter_ui.last_error.clone();
+                    cx.notify();
+                    return;
+                };
+
+                let live_rev = cur_ed.read(cx).model.revision();
+                let current_version = FormatVersion {
+                    workspace: current_ws,
+                    document: DocumentId(cur_tab.id.0),
+                    generation: cur_tab.model_generation,
+                    revision: live_rev,
+                    request_id: job.version.request_id,
+                };
+
+                match result {
+                    Ok(fmt_res) => match fmt_res.into_edit(current_version) {
+                        Ok(Some(edit)) => {
+                            let apply_res = cur_ed.update(cx, |ed, cx| {
+                                let res = ed.model.apply_format_edit(live_rev, edit);
+                                if matches!(res, Ok(true)) {
+                                    let rows = ed.viewport_lines();
+                                    ed.model.ensure_cursor_visible(rows);
+                                }
+                                cx.notify();
+                                res
+                            });
+                            match apply_res {
+                                Ok(changed) => {
+                                    let msg = if changed {
+                                        format!("Formato aplicado ({label}).")
+                                    } else {
+                                        format!("Sin cambios de formato ({label}).")
+                                    };
+                                    view.formatter_ui.last_error = None;
+                                    view.formatter_ui.last_status = Some(msg.clone());
+                                    view.status_notice = Some(msg);
+                                    if job.save_after {
+                                        view.save_tab_direct(job.tab_id, job.close_after_save, cx);
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = describe_service_error(&err).to_string();
+                                    view.formatter_ui.last_error = Some(msg.clone());
+                                    view.status_notice = Some(msg);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let msg = format!("Sin cambios de formato ({label}).");
+                            view.formatter_ui.last_error = None;
+                            view.formatter_ui.last_status = Some(msg.clone());
+                            view.status_notice = Some(msg);
+                            if job.save_after {
+                                view.save_tab_direct(job.tab_id, job.close_after_save, cx);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = describe_format_error(&err);
+                            view.formatter_ui.last_error = Some(msg.clone());
+                            view.status_notice = Some(msg);
+                        }
+                    },
+                    Err(FormatError::ApprovalRequired) => {
+                        let msg = describe_format_error(&FormatError::ApprovalRequired);
+                        view.formatter_ui.last_error = Some(msg.clone());
+                        view.status_notice = Some(msg);
+                        view.open_formatter_approval_dialog(provider, cx);
+                    }
+                    Err(err) => {
+                        let msg = describe_format_error(&err);
+                        view.formatter_ui.last_error = Some(msg.clone());
+                        view.status_notice = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_formatter_approval_dialog(
+        &mut self,
+        provider: FormatProviderId,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.formatter_ui.open_approval_modal(
+            provider,
+            self.workspace_epoch,
+            self.workspace_root.clone(),
+        );
+        self.fmt_input_a
+            .update(cx, |i, cx| i.set_text("", false, cx));
+        self.fmt_input_b
+            .update(cx, |i, cx| i.set_text("", false, cx));
+        self.fmt_input_c
+            .update(cx, |i, cx| i.set_text("", false, cx));
+        let default_ver = if provider == FormatProviderId::Prettier {
+            "3.6.2"
+        } else {
+            "2.6.9"
+        };
+        self.fmt_input_ver
+            .update(cx, |i, cx| i.set_text(default_ver, false, cx));
+        cx.notify();
+    }
+
+    fn inspect_formatter_approval(&mut self, cx: &mut Context<Self>) {
+        let txt_a = self.fmt_input_a.read(cx).text().to_string();
+        let txt_b = self.fmt_input_b.read(cx).text().to_string();
+        let txt_c = self.fmt_input_c.read(cx).text().to_string();
+        let txt_ver = self.fmt_input_ver.read(cx).text().to_string();
+        if let Some(m) = self.formatter_ui.approval_modal.as_mut() {
+            match m.provider {
+                FormatProviderId::Prettier => m.node_path = txt_a,
+                FormatProviderId::Biome => m.biome_path = txt_a,
+            }
+            m.cli_path = txt_b;
+            m.package_path = txt_c;
+            m.version_input = txt_ver;
+        }
+        let Some(service) = self.formatter.clone() else {
+            if let Some(m) = self.formatter_ui.approval_modal.as_mut() {
+                m.error = Some("No hay FormatterService inyectado.".into());
+            }
+            cx.notify();
+            return;
+        };
+        let expected_ws_epoch = self.workspace_epoch;
+        let Some((seq, installation, version, ws_root)) =
+            self.formatter_ui.begin_inspect(expected_ws_epoch)
+        else {
+            cx.notify();
+            return;
+        };
+        cx.notify();
+
+        let task = cx.background_spawn(async move {
+            service.inspect(installation, version, ws_root.as_deref())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let _ = view
+                    .formatter_ui
+                    .accept_inspect_result(seq, expected_ws_epoch, res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_formatter_approval(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.formatter.clone() else {
+            return;
+        };
+        let expected_ws_epoch = self.workspace_epoch;
+        let Some((seq, proposal, ws_root)) = self.formatter_ui.begin_approve(expected_ws_epoch)
+        else {
+            cx.notify();
+            return;
+        };
+        cx.notify();
+
+        let task =
+            cx.background_spawn(async move { service.approve(&proposal, ws_root.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .formatter_ui
+                    .finish_approve_result(seq, expected_ws_epoch, res)
+                    && let Some(msg) = view.formatter_ui.last_status.clone()
+                {
+                    view.status_notice = Some(msg);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_formatter_status_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        let active_label = if let Some(pending) = &self.formatter_ui.pending {
+            format!("Formateando ({})…", provider_label(pending.provider))
+        } else {
+            format!("Formato: {}", provider_label(self.formatter_ui.provider))
+        };
+        let busy = self.formatter_ui.is_formatting();
+        div()
+            .id("status-formatter-pill")
+            .cursor_pointer()
+            .text_color(if busy {
+                t.accent_primary.to_gpui()
+            } else if self.formatter_ui.last_error.is_some() {
+                t.status_warning.to_gpui()
+            } else {
+                t.fg_secondary.to_gpui()
+            })
+            .hover(|s| s.text_color(t.fg_primary.to_gpui()))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    cx.stop_propagation();
+                    let next = this.formatter_ui.toggle_provider();
+                    this.status_notice =
+                        Some(format!("Proveedor de formato: {}.", provider_label(next)));
+                    cx.notify();
+                }),
+            )
+            .child(SharedString::from(active_label))
+            .into_any_element()
+    }
+
+    fn render_formatter_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        let provider = self.formatter_ui.provider;
+        let busy = self.formatter_ui.is_formatting();
+        div()
+            .mt(px(8.))
+            .p(px(8.))
+            .rounded(px(4.))
+            .bg(t.bg_canvas.to_gpui())
+            .border_1()
+            .border_color(t.border_subtle.to_gpui())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.fg_muted.to_gpui())
+                    .child("Formateador (Shift+Alt+F)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(self.render_small_button(
+                        "fmt-provider-prettier",
+                        "Prettier",
+                        provider == FormatProviderId::Prettier,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.formatter_ui.set_provider(FormatProviderId::Prettier);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.render_small_button(
+                        "fmt-provider-biome",
+                        "Biome",
+                        provider == FormatProviderId::Biome,
+                        false,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.formatter_ui.set_provider(FormatProviderId::Biome);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(self.render_small_button(
+                "fmt-on-save-toggle",
+                if self.formatter_ui.format_on_save {
+                    "Format on Save: Activado"
+                } else {
+                    "Format on Save: Desactivado"
+                },
+                self.formatter_ui.format_on_save,
+                false,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.formatter_ui.format_on_save = !this.formatter_ui.format_on_save;
+                    cx.notify();
+                }),
+            ))
+            .child(self.render_small_button(
+                "fmt-run-now",
+                if busy {
+                    "Formateando…"
+                } else {
+                    "Formatear archivo activo"
+                },
+                false,
+                false,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if let Some(id) = this.tabs.active {
+                        this.request_format_tab(id, false, false, cx);
+                    }
+                }),
+            ))
+            .child(self.render_small_button(
+                "fmt-open-approval",
+                "Inspeccionar / Aprobar proveedor…",
+                false,
+                false,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.open_formatter_approval_dialog(provider, cx);
+                }),
+            ))
+            .when_some(self.formatter_ui.last_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.status_danger.to_gpui())
+                        .child(err),
+                )
+            })
+            .when_some(self.formatter_ui.last_status.clone(), |col, msg| {
+                col.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.fg_secondary.to_gpui())
+                        .child(msg),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_formatter_approval_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.formatter_ui.approval_modal.clone()?;
+        let t = &self.theme.tokens;
+        let busy = matches!(
+            modal.stage,
+            FormatterApprovalStage::Inspecting | FormatterApprovalStage::Approving
+        );
+        let proposal = match &modal.stage {
+            FormatterApprovalStage::Proposal(p) => Some(p.clone()),
+            _ => None,
+        };
+        let label = provider_label(modal.provider);
+
+        Some(
+            div()
+                .id("formatter-approval-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(t.bg_scrim.to_gpui())
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(px(520.))
+                        .p(px(16.))
+                        .rounded(px(8.))
+                        .bg(t.bg_elevated.to_gpui())
+                        .border_1()
+                        .border_color(t.border_strong.to_gpui())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(t.fg_primary.to_gpui())
+                                .child(format!("Inspección y aprobación de {label}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .child(self.render_small_button(
+                                    "modal-fmt-prettier",
+                                    "Prettier",
+                                    modal.provider == FormatProviderId::Prettier,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                        if let Some(m) = this.formatter_ui.approval_modal.as_mut() {
+                                            m.provider = FormatProviderId::Prettier;
+                                            m.stage = FormatterApprovalStage::Configure;
+                                            m.error = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_small_button(
+                                    "modal-fmt-biome",
+                                    "Biome",
+                                    modal.provider == FormatProviderId::Biome,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                        if let Some(m) = this.formatter_ui.approval_modal.as_mut() {
+                                            m.provider = FormatProviderId::Biome;
+                                            m.stage = FormatterApprovalStage::Configure;
+                                            m.error = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(self.fmt_input_a.clone())
+                        .when(modal.provider == FormatProviderId::Prettier, |col| {
+                            col.child(self.fmt_input_b.clone())
+                                .child(self.fmt_input_c.clone())
+                        })
+                        .child(self.fmt_input_ver.clone())
+                        .when_some(proposal, |col, p| {
+                            let hex = format_sha256_hex(&p.sha256);
+                            col.child(
+                                div()
+                                    .p(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(t.bg_canvas.to_gpui())
+                                    .border_1()
+                                    .border_color(t.accent_primary.to_gpui())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .child(format!("Versión verificada: {}", p.version))
+                                    .child(format!("Instalación: {:?}", p.installation))
+                                    .child(format!("SHA-256: {hex}")),
+                            )
+                        })
+                        .when_some(modal.error.clone(), |col, err| {
+                            col.child(
+                                div()
+                                    .p(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(t.bg_canvas.to_gpui())
+                                    .border_1()
+                                    .border_color(t.status_danger.to_gpui())
+                                    .text_size(px(11.))
+                                    .text_color(t.status_danger.to_gpui())
+                                    .child(err),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(self.render_small_button(
+                                    "fmt-modal-cancel",
+                                    "Cancelar",
+                                    false,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                        if let Some(m) = &this.formatter_ui.approval_modal
+                                            && !matches!(
+                                                m.stage,
+                                                FormatterApprovalStage::Inspecting
+                                                    | FormatterApprovalStage::Approving
+                                            )
+                                        {
+                                            this.formatter_ui.approval_modal = None;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                                .child(self.render_small_button(
+                                    "fmt-modal-inspect",
+                                    if matches!(modal.stage, FormatterApprovalStage::Inspecting) {
+                                        "Inspeccionando…"
+                                    } else {
+                                        "Inspeccionar"
+                                    },
+                                    false,
+                                    false,
+                                    cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                        if !busy {
+                                            this.inspect_formatter_approval(cx);
+                                        }
+                                    }),
+                                ))
+                                .when(
+                                    matches!(modal.stage, FormatterApprovalStage::Proposal(_)),
+                                    |row| {
+                                        row.child(self.render_small_button(
+                                            "fmt-modal-approve",
+                                            "Confirmar y aprobar",
+                                            true,
+                                            false,
+                                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                                this.confirm_formatter_approval(cx);
+                                            }),
+                                        ))
+                                    },
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_explorer_dialog_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dlg = self.explorer_dialog.clone()?;
         let t = &self.theme.tokens;
@@ -8300,6 +9057,7 @@ impl Render for NexoShellView {
             .on_action(cx.listener(Self::on_find_prev_match))
             .on_action(cx.listener(Self::on_reload_active))
             .on_action(cx.listener(Self::on_save_active))
+            .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_close_active_tab))
             .on_action(cx.listener(Self::on_next_doc_tab))
             .on_action(cx.listener(Self::on_prev_doc_tab))
@@ -8319,6 +9077,7 @@ impl Render for NexoShellView {
             .children(self.render_context_menu(cx))
             .children(self.render_palette_modal(cx))
             .children(self.render_explorer_dialog_modal(cx))
+            .children(self.render_formatter_approval_modal(cx))
             .children(self.render_switch_prompt_modal(cx))
             .children(self.render_exit_prompt_modal(cx))
             .children(self.render_close_prompt_modal(cx))
@@ -8403,6 +9162,7 @@ fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("f3", FindNextMatch, None),
         KeyBinding::new("shift-f3", FindPrevMatch, None),
         KeyBinding::new("ctrl-s", SaveActiveFile, None),
+        KeyBinding::new("shift-alt-f", FormatDocument, None),
         KeyBinding::new("ctrl-w", CloseActiveTab, None),
         KeyBinding::new("ctrl-tab", NextDocumentTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevDocumentTab, None),
@@ -10151,6 +10911,303 @@ mod tests {
                 upper_open_text: "export const token = 'needle';\n".to_string(),
                 upper_disk: "export const token = 'needle';\n".to_string(),
                 lower_disk: "export const token = 'patched';\n".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn gpui_formatter_shift_alt_f_indicator_stale_discard_atomic_undo_and_approval() {
+        use nexo_contracts::formatter::{
+            FormatJob, FormatResult, FormatterApproval, FormatterInstallation,
+        };
+        use nexo_contracts::{Edit, TextRange};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockFormatterService {
+            approved: AtomicBool,
+            delay_ms: AtomicUsize,
+            approve_calls: AtomicUsize,
+        }
+        struct MockFormatJob {
+            req: FormatRequest,
+            approved: bool,
+            delay_ms: usize,
+        }
+        impl FormatJob for MockFormatJob {
+            fn wait(self: Box<Self>) -> Result<FormatResult, FormatError> {
+                if self.delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(self.delay_ms as u64));
+                }
+                if !self.approved {
+                    return Err(FormatError::ApprovalRequired);
+                }
+                let next = self.req.text.replace("  ", " ");
+                let edit = (next != *self.req.text).then(|| Edit {
+                    range: TextRange(0..self.req.text.len()),
+                    replacement: next,
+                });
+                Ok(FormatResult::new(self.req.version, edit))
+            }
+        }
+        impl FormatterService for MockFormatterService {
+            fn inspect(
+                &self,
+                installation: FormatterInstallation,
+                version: String,
+                _: Option<&Path>,
+            ) -> Result<FormatterApproval, FormatError> {
+                Ok(FormatterApproval {
+                    installation,
+                    version,
+                    sha256: [0x5A; 32],
+                })
+            }
+            fn approve(
+                &self,
+                approval: &FormatterApproval,
+                _: Option<&Path>,
+            ) -> Result<(), FormatError> {
+                assert_eq!(approval.sha256, [0x5A; 32]);
+                self.approve_calls.fetch_add(1, Ordering::SeqCst);
+                self.approved.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn submit(
+                &self,
+                _: FormatProviderId,
+                request: FormatRequest,
+            ) -> Result<Box<dyn FormatJob>, FormatError> {
+                Ok(Box::new(MockFormatJob {
+                    approved: self.approved.load(Ordering::SeqCst),
+                    delay_ms: self.delay_ms.load(Ordering::SeqCst),
+                    req: request,
+                }))
+            }
+        }
+
+        let service = Arc::new(MockFormatterService {
+            approved: AtomicBool::new(false),
+            delay_ms: AtomicUsize::new(40),
+            approve_calls: AtomicUsize::new(0),
+        });
+        let backend = Arc::new(InMemoryWorkspaceBackend::empty("fmt-ws"));
+        backend.insert_file("src/app.ts", "const  x =  1;\nconst  café =  2;\n");
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct FormatterGpuiOutcome {
+            stale_preserved: bool,
+            formatted_ok: bool,
+            undo_ok: bool,
+            approve_calls: usize,
+        }
+        let outcome_slot: Arc<Mutex<Option<FormatterGpuiOutcome>>> = Arc::new(Mutex::new(None));
+        let outcome_capture = Arc::clone(&outcome_slot);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.initial_backend = Some(backend.clone());
+                cfg.formatter = Some(service.clone());
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(view.clone());
+                            view
+                        },
+                    )
+                    .expect("open offscreen formatter window");
+
+                let view = view_slot.lock().unwrap().take().expect("view created");
+                let any_window: gpui::AnyWindowHandle = window.into();
+                let _ = window.update(cx, |shell, _, cx| {
+                    shell.open_workspace_file(PathBuf::from("src/app.ts"), false, true, cx);
+                });
+                let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+
+                let async_service = Arc::clone(&service);
+                cx.spawn(async move |cx| {
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let ready = cx
+                            .update(|cx| {
+                                view.read(cx)
+                                    .tabs
+                                    .find_by_path(Path::new("src/app.ts"))
+                                    .is_some()
+                            })
+                            .unwrap_or(false);
+                        if ready {
+                            break;
+                        }
+                    }
+
+                    // 1) Unapproved provider -> ApprovalRequired opens modal -> inspect -> approve.
+                    let _ = window.update(cx, |shell, window, cx| {
+                        shell.on_format_document(&FormatDocument, window, cx);
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let opened = cx
+                            .update(|cx| view.read(cx).formatter_ui.approval_modal.is_some())
+                            .unwrap_or(false);
+                        if opened {
+                            break;
+                        }
+                    }
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.formatter_ui.set_provider(FormatProviderId::Biome);
+                        if let Some(m) = shell.formatter_ui.approval_modal.as_mut() {
+                            m.provider = FormatProviderId::Biome;
+                        }
+                        shell
+                            .fmt_input_a
+                            .update(cx, |i, cx| i.set_text("C:\\tools\\biome.exe", false, cx));
+                        shell
+                            .fmt_input_ver
+                            .update(cx, |i, cx| i.set_text("2.6.9", false, cx));
+                        shell.inspect_formatter_approval(cx);
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let has_proposal = cx
+                            .update(|cx| {
+                                view.read(cx)
+                                    .formatter_ui
+                                    .approval_modal
+                                    .as_ref()
+                                    .is_some_and(|m| {
+                                        matches!(m.stage, FormatterApprovalStage::Proposal(_))
+                                    })
+                            })
+                            .unwrap_or(false);
+                        if has_proposal {
+                            break;
+                        }
+                    }
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.confirm_formatter_approval(cx);
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let approved_done = cx
+                            .update(|cx| view.read(cx).formatter_ui.approval_modal.is_none())
+                            .unwrap_or(false);
+                        if approved_done {
+                            break;
+                        }
+                    }
+
+                    // 2) Dispatch FormatDocument -> check indicator & stale discard when typing during flight.
+                    let _ = window.update(cx, |shell, window, cx| {
+                        shell.on_format_document(&FormatDocument, window, cx);
+                        assert!(shell.formatter_ui.is_formatting());
+                        let tab_id = shell.tabs.active.unwrap();
+                        let ed = shell.editors[&tab_id].clone();
+                        ed.update(cx, |ed, cx| {
+                            let _ = ed.model.replace_range_bytes(0..0, "// edited\n");
+                            cx.notify();
+                        });
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let finished = cx
+                            .update(|cx| !view.read(cx).formatter_ui.is_formatting())
+                            .unwrap_or(false);
+                        if finished {
+                            break;
+                        }
+                    }
+                    let stale_preserved = cx
+                        .update(|cx| {
+                            let shell = view.read(cx);
+                            let tab_id = shell.tabs.active.unwrap();
+                            let txt = shell.editors[&tab_id].read(cx).model.text().to_string();
+                            txt.starts_with("// edited\n")
+                                && shell.formatter_ui.last_error.is_some()
+                        })
+                        .unwrap_or(false);
+
+                    // 3) Clean format + single atomic undo.
+                    async_service.delay_ms.store(0, Ordering::SeqCst);
+                    let _ = window.update(cx, |shell, window, cx| {
+                        shell.on_format_document(&FormatDocument, window, cx);
+                    });
+                    let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                        let finished = cx
+                            .update(|cx| !view.read(cx).formatter_ui.is_formatting())
+                            .unwrap_or(false);
+                        if finished {
+                            break;
+                        }
+                    }
+                    let (formatted_ok, undo_ok) = window
+                        .update(cx, |shell, _, cx| {
+                            let tab_id = shell.tabs.active.unwrap();
+                            let ed = shell.editors[&tab_id].clone();
+                            ed.update(cx, |ed, cx| {
+                                let after_fmt = ed.model.text().to_string();
+                                let fmt_ok =
+                                    after_fmt == "// edited\nconst x = 1;\nconst café = 2;\n";
+                                let undone = ed.model.undo().unwrap_or(false);
+                                let after_undo = ed.model.text().to_string();
+                                cx.notify();
+                                (
+                                    fmt_ok,
+                                    undone
+                                        && after_undo
+                                            == "// edited\nconst  x =  1;\nconst  café =  2;\n",
+                                )
+                            })
+                        })
+                        .unwrap_or((false, false));
+
+                    let calls = async_service.approve_calls.load(Ordering::SeqCst);
+                    *outcome_capture.lock().unwrap() = Some(FormatterGpuiOutcome {
+                        stale_preserved,
+                        formatted_ok,
+                        undo_ok,
+                        approve_calls: calls,
+                    });
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        assert_eq!(
+            outcome_slot.lock().unwrap().as_ref(),
+            Some(&FormatterGpuiOutcome {
+                stale_preserved: true,
+                formatted_ok: true,
+                undo_ok: true,
+                approve_calls: 1,
             })
         );
     }

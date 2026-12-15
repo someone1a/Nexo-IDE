@@ -739,6 +739,81 @@ impl EditorModel {
         Ok(())
     }
 
+    /// Returns `true` while an IME composition or provisional edit is active.
+    pub fn has_active_ime(&self) -> bool {
+        self.marked_range.is_some() || self.provisional.is_some()
+    }
+
+    /// Applies an external formatter edit in a single undoable transaction after checking
+    /// revision, read-only state, and absence of active IME composition, preserving cursor and
+    /// selection line/column as closely as possible.
+    pub fn apply_format_edit(
+        &mut self,
+        expected_revision: Revision,
+        edit: Edit,
+    ) -> Result<bool, ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.has_active_ime() {
+            return Err(ServiceError::Cancelled);
+        }
+        let actual = self.history.revision();
+        if actual != expected_revision {
+            return Err(ServiceError::StaleRevision { actual });
+        }
+        let range = &edit.range.0;
+        if range.start > range.end
+            || range.end > self.snapshot.len()
+            || !self.snapshot.is_char_boundary(range.start)
+            || !self.snapshot.is_char_boundary(range.end)
+        {
+            return Err(ServiceError::InvalidRange);
+        }
+        if self.snapshot.get(range.clone()) == Some(edit.replacement.as_str()) {
+            return Ok(false);
+        }
+
+        let old_anchor = self.line_col_at_byte(self.anchor);
+        let old_head = self.line_col_at_byte(self.head);
+        let next_rev = self.history.apply_transaction(expected_revision, &[edit])?;
+        self.marked_range = None;
+        self.provisional = None;
+        self.sync_snapshot();
+        self.anchor = self.byte_at_line_col(old_anchor.0, old_anchor.1);
+        self.head = self.byte_at_line_col(old_head.0, old_head.1);
+        self.clamp_selection();
+        self.preferred_grapheme_col = None;
+        self.record_syntax_snapshot(next_rev.0);
+        Ok(true)
+    }
+
+    fn line_col_at_byte(&self, byte: usize) -> (usize, usize) {
+        let clamped = self.snap_byte_to_boundary(byte);
+        let prefix = &self.snapshot[..clamped];
+        let line_idx = prefix.bytes().filter(|&b| b == b'\n').count();
+        let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col = self.snapshot[line_start..clamped].chars().count();
+        (line_idx, col)
+    }
+
+    fn byte_at_line_col(&self, line_idx: usize, col: usize) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        let target_line = line_idx.min(self.lines.len().saturating_sub(1));
+        let span = &self.lines[target_line];
+        let content = &self.snapshot[span.content.clone()];
+        let mut offset = 0usize;
+        for (idx, ch) in content.chars().enumerate() {
+            if idx >= col {
+                break;
+            }
+            offset += ch.len_utf8();
+        }
+        self.snap_byte_to_boundary(span.content.start + offset)
+    }
+
     pub fn utf16_offset_from_utf8(&self, utf8_offset: usize) -> usize {
         let clamped = utf8_offset.min(self.snapshot.len());
         let mut utf16 = 0;

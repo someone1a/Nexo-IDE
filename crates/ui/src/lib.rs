@@ -15,6 +15,7 @@ pub mod assets;
 pub mod editor;
 pub mod explorer;
 pub mod explorer_mutations_ui;
+pub mod formatter_ui;
 pub mod gpui_editor;
 pub mod gpui_shell;
 pub mod gpui_terminal;
