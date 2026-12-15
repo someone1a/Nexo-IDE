@@ -23,3 +23,9 @@ Los pasos usan EditorModel. Marcar equivale a replace_and_mark_text_utf16(None, 
 La prueba GPUI entregada cancela sin selección y no comprueba redo después. El ajuste de altura del scrollbar del editor limita el mínimo al alto disponible. No cubre el lienzo de terminal. No se acreditan teclado físico, IME físico ni latencia instrumentada.
 
 Antigravity debe retomar la misma reserva con Resume, preservar texto, selección y ambas pilas al cancelar y añadir los tres casos como regresiones. Solicitar Submit del delta acotado. No hace falta repetir la matriz completa. Tras commit de Codex y Release del propietario, tomar A-030-S01 de inmediato.
+
+## Delta correctivo aprobado por Codex
+
+Se cotejaron las cuatro entradas SHA-256 del nuevo Submit y se verificó que ambos archivos Rust coincidían con las fuentes de la exportación probada sobre 5f3c824. Los cinco casos anteriores pasaron con la composición provisional, incluidos los tres fallos de cancelación. Se reutilizó la evidencia de 95 pruebas de Antigravity. No se acredita teclado físico, IME físico ni latencia instrumentada.
+
+Commit 5dcd70d5b6f577757847e88cacb40401b1118c3b. Tras confirmar Walter y Antigravity el cese y comprobar que las rutas estaban limpias, Recover liberó la reserva committed con credencial vencida. Rutas verificadas: crates/ui/src/editor.rs, crates/ui/src/gpui_editor.rs, crates/ui/src/web_editing.rs, docs/evidence/A-026-S01.md y docs/tasks/A-026-S01.md. La tarea siguiente es A-030-S01.
