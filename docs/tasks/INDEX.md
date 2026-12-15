@@ -30,9 +30,9 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [A-020](A-020.md) | Antigravity | REVIEW | [C-020](C-020.md) | 2 |
 | [A-020-S01](A-020-S01.md) | Antigravity | TODO | [A-020](A-020.md) | 2 |
 | [C-021](C-021.md) | Codex | DONE | [C-014](C-014.md) | 2 |
-| [A-021](A-021.md) | Antigravity | REVIEW | [C-021](C-021.md) | 2 |
-| [A-021-S01](A-021-S01.md) | Antigravity | REVIEW | [C-021](C-021.md) | 2 |
-| [C-021-S01](C-021-S01.md) | Codex | TODO | [C-021](C-021.md), [A-021-S01](A-021-S01.md) | 2 |
+| [A-021](A-021.md) | Antigravity | DONE | [C-021](C-021.md) | 2 |
+| [A-021-S01](A-021-S01.md) | Antigravity | DONE | [C-021](C-021.md) | 2 |
+| [C-021-S01](C-021-S01.md) | Codex | READY | [C-021](C-021.md), [A-021-S01](A-021-S01.md) | 2 |
 | [C-022](C-022.md) | Codex | REVIEW | [C-014](C-014.md) | 2 |
 | [C-022-S01](C-022-S01.md) | Codex | DONE | [C-014](C-014.md) | 2 |
 | [C-022-S02](C-022-S02.md) | Codex | DONE | [C-022-S01](C-022-S01.md) | 2 |
@@ -64,6 +64,7 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [C-032-S03](C-032-S03.md) | Codex | DONE | [C-032-S01](C-032-S01.md), [C-032-S02](C-032-S02.md) | 3 |
 | [C-032-S04](C-032-S04.md) | Codex | REVIEW | [C-032-S01](C-032-S01.md), [C-032-S02](C-032-S02.md) | 3 |
 | [C-032-S05](C-032-S05.md) | Codex | REVIEW | [C-032-S02](C-032-S02.md) | 3 |
+| [C-032-S06](C-032-S06.md) | Codex | READY | [C-032-S02](C-032-S02.md) | 3 |
 | [C-032](C-032.md) | Codex | TODO | [C-023](C-023.md) | 3 |
 | [A-032](A-032.md) | Antigravity | TODO | [C-032](C-032.md) | 3 |
 | [C-033-S01](C-033-S01.md) | Codex | REVIEW | [C-014](C-014.md) | 3 |
