@@ -23,6 +23,14 @@ fn uri(path: &Path) -> io::Result<String> {
     Ok(Url::from_file_path(path).map_err(|_| invalid())?.into())
 }
 
+fn file_path(raw: &str) -> Option<PathBuf> {
+    let url = Url::parse(raw).ok()?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    url.to_file_path().ok()
+}
+
 #[derive(Clone, Copy)]
 pub enum Profile<'a> {
     TypeScript,
@@ -49,6 +57,15 @@ impl Profile<'_> {
 struct Document {
     version: i32,
     text: String,
+    diagnostics: Option<Publication>,
+}
+
+/// None means the server omitted the version. Such data is provisional,
+/// never evidence of a particular revision or authority to apply edits.
+#[derive(Debug)]
+pub struct Publication {
+    pub version: Option<i32>,
+    pub items: Vec<Value>,
 }
 type WriteRequest = (Value, SyncSender<io::Result<()>>);
 
@@ -191,24 +208,81 @@ impl<'a> Server<'a> {
             Instant::now() + TIMEOUT,
         )
     }
+    fn dispatch(&mut self, end: Instant) -> io::Result<Option<Value>> {
+        if Instant::now() >= end {
+            return Err(timeout());
+        }
+        let msg = self
+            .incoming
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => timeout(),
+                _ => ErrorKind::BrokenPipe.into(),
+            })??;
+        if msg.get("method").is_some() {
+            if let Some(request) = msg.get("id") {
+                self.write(json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"Method not supported"}}),end)?;
+            } else if msg["method"] == "textDocument/publishDiagnostics" {
+                Self::record_diagnostics(&mut self.docs, msg);
+            }
+            return Ok(None);
+        }
+        Ok(Some(msg))
+    }
+
+    fn record_diagnostics(docs: &mut HashMap<String, Document>, mut msg: Value) {
+        let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let Some(raw) = params.get("uri").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(path) = file_path(raw) else { return };
+        let Some(doc) = docs
+            .iter_mut()
+            .find_map(|(key, doc)| (file_path(key).as_ref() == Some(&path)).then_some(doc))
+        else {
+            return;
+        };
+        let version = match params.get("version") {
+            None => None,
+            Some(v) if v.as_i64() == Some(i64::from(doc.version)) => Some(doc.version),
+            _ => return,
+        };
+        if let Some(Value::Array(items)) = params.remove("diagnostics")
+            && items.len() <= 1000
+        {
+            doc.diagnostics = Some(Publication { version, items });
+        }
+    }
+
+    /// Wait on the worker only. Each server owns its stream and its documents.
+    pub fn next_diagnostics(
+        &mut self,
+        key: &str,
+        expected: i32,
+        end: Instant,
+    ) -> io::Result<Publication> {
+        loop {
+            let doc = self
+                .docs
+                .get_mut(key)
+                .filter(|d| d.version == expected)
+                .ok_or_else(invalid)?;
+            if let Some(batch) = doc.diagnostics.take() {
+                return Ok(batch);
+            }
+            if self.dispatch(end)?.is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+
     fn reply(&mut self, id: i32, end: Instant) -> io::Result<Value> {
         loop {
-            if Instant::now() >= end {
-                return Err(timeout());
-            }
-            let msg = self
-                .incoming
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .map_err(|e| match e {
-                    mpsc::RecvTimeoutError::Timeout => timeout(),
-                    _ => ErrorKind::BrokenPipe.into(),
-                })??;
-            if msg.get("method").is_some() {
-                if let Some(request) = msg.get("id") {
-                    self.write(json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"Method not supported"}}),end)?;
-                }
+            let Some(msg) = self.dispatch(end)? else {
                 continue;
-            }
+            };
             if msg["id"] != id || msg.get("error").is_some() {
                 return Err(invalid());
             }
@@ -244,6 +318,7 @@ impl<'a> Server<'a> {
             Document {
                 version: 1,
                 text: text.into(),
+                diagnostics: None,
             },
         );
         Ok(key)
@@ -281,7 +356,19 @@ impl<'a> Server<'a> {
             "textDocument/didChange",
             json!({"textDocument":{"uri":key,"version":version},"contentChanges":[edit]}),
         )?;
-        self.docs.insert(key.into(), Document { version, text });
+        // Changing a component can invalidate an external template even
+        // though the template's own version has not advanced.
+        for other in self.docs.values_mut() {
+            other.diagnostics = None;
+        }
+        self.docs.insert(
+            key.into(),
+            Document {
+                version,
+                text,
+                diagnostics: None,
+            },
+        );
         Ok(version)
     }
     /// One synchronous request per worker. On timeout discard this generation.
@@ -355,5 +442,48 @@ impl Drop for Server<'_> {
         self.job.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publications_are_scoped_and_unversioned_data_stays_provisional() {
+        let key = "file:///C:/demo/app.html";
+        let mut docs = HashMap::from([(
+            key.to_owned(),
+            Document {
+                version: 3,
+                text: "abc".into(),
+                diagnostics: None,
+            },
+        )]);
+        for params in [
+            json!({"uri":key,"version":2,"diagnostics":[]}),
+            json!({"uri":key,"version":4,"diagnostics":[]}),
+            json!({"uri":"file:///C:/other/app.html","version":3,"diagnostics":[]}),
+            json!({"uri":key,"version":3,"diagnostics":vec![Value::Null;1001]}),
+            json!({"uri":key,"version":3}),
+            json!([]),
+        ] {
+            Server::record_diagnostics(&mut docs, json!({"params":params}));
+            assert!(docs[key].diagnostics.is_none());
+        }
+        Server::record_diagnostics(
+            &mut docs,
+            json!({"params":{"uri":"file:///c%3A/demo/app.html","diagnostics":[{"message":"check"}]}}),
+        );
+        let batch = docs[key].diagnostics.as_ref().unwrap();
+        assert_eq!(batch.version, None);
+        assert_eq!(batch.items.len(), 1);
+        Server::record_diagnostics(
+            &mut docs,
+            json!({"params":{"uri":key,"version":3,"diagnostics":[]}}),
+        );
+        let clear = docs[key].diagnostics.as_ref().unwrap();
+        assert_eq!(clear.version, Some(3));
+        assert!(clear.items.is_empty());
     }
 }
