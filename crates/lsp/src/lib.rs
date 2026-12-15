@@ -5,6 +5,8 @@ pub mod editor;
 mod job;
 #[cfg(windows)]
 pub mod stdio;
+#[cfg(windows)]
+pub mod worker;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,

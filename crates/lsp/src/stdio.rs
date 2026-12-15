@@ -14,7 +14,7 @@ use std::{
 use url::Url;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_TEXT: usize = 512 * 1024;
+pub(crate) const MAX_TEXT: usize = 512 * 1024;
 const MAX_DOCS: usize = 32;
 fn timeout() -> io::Error {
     ErrorKind::TimedOut.into()
@@ -90,6 +90,19 @@ impl<'a> Server<'a> {
         workspace: &Path,
         profile: Profile<'a>,
     ) -> io::Result<Self> {
+        Self::start_interruptible(node, script, workspace, profile, &|| false)
+    }
+
+    pub(crate) fn start_interruptible(
+        node: &Path,
+        script: &Path,
+        workspace: &Path,
+        profile: Profile<'a>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        if cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
         if ![node, script, workspace].iter().all(|p| p.is_absolute()) || !workspace.is_dir() {
             return Err(invalid());
         }
@@ -162,7 +175,7 @@ impl<'a> Server<'a> {
                 "synchronization":{"dynamicRegistration":false},"publishDiagnostics":{"versionSupport":true},
                 "completion":{"completionItem":{"snippetSupport":true}},"hover":{},"definition":{}}}
         }}),end)?;
-        let result = server.reply(0, end)?;
+        let result = server.reply_interruptible(0, end, cancelled)?;
         let caps = &result["capabilities"];
         if caps.get("positionEncoding").is_some_and(|v| v != "utf-16") {
             return Err(invalid());
@@ -208,17 +221,30 @@ impl<'a> Server<'a> {
             Instant::now() + TIMEOUT,
         )
     }
-    fn dispatch(&mut self, end: Instant) -> io::Result<Option<Value>> {
-        if Instant::now() >= end {
-            return Err(timeout());
-        }
-        let msg = self
-            .incoming
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-            .map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => timeout(),
-                _ => ErrorKind::BrokenPipe.into(),
-            })??;
+    fn dispatch(
+        &mut self,
+        end: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Option<Value>> {
+        let msg = loop {
+            if cancelled() {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout());
+            }
+            match self
+                .incoming
+                .recv_timeout(remaining.min(Duration::from_millis(25)))
+            {
+                Ok(msg) => break msg?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+            }
+        };
         if msg.get("method").is_some() {
             if let Some(request) = msg.get("id") {
                 self.write(json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"Method not supported"}}),end)?;
@@ -263,6 +289,16 @@ impl<'a> Server<'a> {
         expected: i32,
         end: Instant,
     ) -> io::Result<Publication> {
+        self.diagnostics_interruptible(key, expected, end, &|| false)
+    }
+
+    pub(crate) fn diagnostics_interruptible(
+        &mut self,
+        key: &str,
+        expected: i32,
+        end: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Publication> {
         loop {
             let doc = self
                 .docs
@@ -272,15 +308,24 @@ impl<'a> Server<'a> {
             if let Some(batch) = doc.diagnostics.take() {
                 return Ok(batch);
             }
-            if self.dispatch(end)?.is_some() {
+            if self.dispatch(end, cancelled)?.is_some() {
                 return Err(invalid());
             }
         }
     }
 
     fn reply(&mut self, id: i32, end: Instant) -> io::Result<Value> {
+        self.reply_interruptible(id, end, &|| false)
+    }
+
+    fn reply_interruptible(
+        &mut self,
+        id: i32,
+        end: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Value> {
         loop {
-            let Some(msg) = self.dispatch(end)? else {
+            let Some(msg) = self.dispatch(end, cancelled)? else {
                 continue;
             };
             if msg["id"] != id || msg.get("error").is_some() {
@@ -392,6 +437,20 @@ impl<'a> Server<'a> {
         feature: crate::Feature,
         byte: usize,
     ) -> io::Result<Value> {
+        self.query_interruptible(key, expected, feature, byte, &|| false)
+    }
+
+    pub(crate) fn query_interruptible(
+        &mut self,
+        key: &str,
+        expected: i32,
+        feature: crate::Feature,
+        byte: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Value> {
+        if cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let doc = self.docs.get(key).ok_or_else(invalid)?;
         if doc.version != expected {
             return Err(invalid());
@@ -412,12 +471,20 @@ impl<'a> Server<'a> {
         let id = msg["id"].as_i64().ok_or_else(invalid)? as i32;
         let end = Instant::now() + TIMEOUT;
         self.write(msg, end)?;
-        let result = self.reply(id, end);
+        let result = self.reply_interruptible(id, end, cancelled);
+        if matches!(&result, Err(e) if e.kind() == ErrorKind::Interrupted)
+            && let Some(cancel) = self.requests.cancel(id)
+        {
+            let _ = self.write(cancel, Instant::now() + Duration::from_millis(50));
+        }
         self.requests.cancel(id);
         if result.is_err() {
             self.job.take();
         }
         result
+    }
+    pub(crate) fn running(&self) -> bool {
+        self.job.is_some()
     }
     pub fn close(&mut self, key: &str) -> io::Result<()> {
         if !self.docs.contains_key(key) {

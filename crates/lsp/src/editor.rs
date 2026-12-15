@@ -134,7 +134,7 @@ impl<'a> Snapshot<'a> {
         let publication = server.next_diagnostics(self.uri, self.version.lsp, deadline)?;
         self.diagnostics(publication).ok_or_else(crate::invalid)
     }
-    fn diagnostics(&self, publication: Publication) -> Option<Diagnostics> {
+    pub(crate) fn diagnostics(&self, publication: Publication) -> Option<Diagnostics> {
         if publication.version.is_some_and(|v| v != self.version.lsp)
             || publication.items.len() > 1000
         {
@@ -243,10 +243,26 @@ impl Request {
         source: &Snapshot<'_>,
         open: &[&Snapshot<'_>],
     ) -> io::Result<Response> {
+        self.query_interruptible(server, source, open, &|| false)
+    }
+
+    pub(crate) fn query_interruptible(
+        &self,
+        server: &mut Server<'_>,
+        source: &Snapshot<'_>,
+        open: &[&Snapshot<'_>],
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Response> {
         if self.version != source.version {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let value = server.query(source.uri, self.version.lsp, self.feature, self.prefix.end)?;
+        let value = server.query_interruptible(
+            source.uri,
+            self.version.lsp,
+            self.feature,
+            self.prefix.end,
+            cancelled,
+        )?;
         Ok(self.decode(source, open, &value))
     }
     fn decode(&self, source: &Snapshot<'_>, open: &[&Snapshot<'_>], value: &Value) -> Response {
