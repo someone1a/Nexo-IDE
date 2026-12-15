@@ -1,5 +1,7 @@
 //! Transport primitives for one server generation. Explicit Windows stdio experiments.
 #[cfg(windows)]
+pub mod editor;
+#[cfg(windows)]
 mod job;
 #[cfg(windows)]
 pub mod stdio;
