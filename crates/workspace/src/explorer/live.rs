@@ -10,7 +10,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::RecvTimeoutError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -21,6 +22,31 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 8192;
 const WORKERS: usize = 4;
 const IO_WAIT: Duration = Duration::from_millis(200);
+const HTML: &str = "text/html; charset=utf-8";
+const RELOAD_SCRIPT: &[u8] = br#"(() => {
+    const script = document.currentScript;
+    const endpoint = new URL(".nexo-reload", script.src);
+    let generation = script.dataset.generation;
+    async function poll() {
+        try {
+            const response = await fetch(endpoint, { cache: "no-store" });
+            if (response.ok) {
+                const next = await response.text();
+                if (next !== "0") {
+                    if (generation !== "0" && generation !== next) {
+                        location.reload();
+                        return;
+                    }
+                    generation = next;
+                }
+            }
+        } catch (_) {
+            // The preview may be restarting or closed.
+        }
+        setTimeout(poll, 600);
+    }
+    setTimeout(poll, 600);
+})();"#;
 
 pub struct LiveServer {
     address: SocketAddr,
@@ -45,12 +71,35 @@ impl WorkspaceFiles {
             stopped: Arc::new(AtomicBool::new(false)),
             workers: vec![],
         };
+        let watcher = self.watch_files(Duration::from_millis(500))?;
+        let generation = Arc::new(AtomicU64::new(0));
+        let changes = generation.clone();
+        let stop = server.stopped.clone();
+        server.workers.push(
+            thread::Builder::new()
+                .name("nexo-preview-reload".into())
+                .spawn(move || {
+                    let mut last = None;
+                    while !stop.load(Ordering::Acquire) {
+                        match watcher.updates().recv_timeout(IO_WAIT) {
+                            Ok(Ok(next)) if last.as_ref() != Some(&next) => {
+                                last = Some(next);
+                                changes.fetch_add(1, Ordering::Release);
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                })?,
+        );
         for _ in 0..WORKERS {
             let listener = socket.clone();
             let workspace = self.clone();
             let stop = server.stopped.clone();
             let host = host.clone();
             let prefix = prefix.clone();
+            let generation = generation.clone();
             server
                 .workers
                 .push(
@@ -60,7 +109,14 @@ impl WorkspaceFiles {
                             while !stop.load(Ordering::Acquire) {
                                 match listener.accept() {
                                     Ok((stream, peer)) if peer.ip().is_loopback() => {
-                                        let _ = serve(stream, &workspace, &host, &prefix, &stop);
+                                        let _ = serve(
+                                            stream,
+                                            &workspace,
+                                            &host,
+                                            &prefix,
+                                            &stop,
+                                            &generation,
+                                        );
                                     }
                                     Ok(_) => {}
                                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -153,7 +209,7 @@ fn resource(target: &str, prefix: &str) -> Option<(PathBuf, &'static str)> {
         path.push(name.as_ref());
     }
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
+        "html" | "htm" => HTML,
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" => "application/json",
@@ -217,6 +273,7 @@ fn serve(
     host: &str,
     prefix: &str,
     stop: &AtomicBool,
+    generation: &AtomicU64,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_WAIT))?;
     stream.set_write_timeout(Some(IO_WAIT))?;
@@ -272,11 +329,40 @@ fn serve(
         Some("GET") => false,
         _ => return error(&mut stream, "405 Method Not Allowed"),
     };
-    let Some((path, mime)) = resource(req.path.unwrap_or_default(), prefix) else {
-        return error(&mut stream, "404 Not Found");
-    };
-    let Some((size, body)) = read_asset(workspace, &path, head, stop) else {
-        return error(&mut stream, "404 Not Found");
+    let target = req.path.unwrap_or_default();
+    let revision = generation.load(Ordering::Acquire);
+    let route = target
+        .split('?')
+        .next()
+        .and_then(|path| path.strip_prefix(prefix));
+    let (mime, size, body) = match route {
+        Some(".nexo-reload") => {
+            let body = revision.to_string().into_bytes();
+            ("text/plain; charset=utf-8", body.len() as u64, body)
+        }
+        Some(".nexo-reload.js") => (
+            "text/javascript; charset=utf-8",
+            RELOAD_SCRIPT.len() as u64,
+            RELOAD_SCRIPT.to_vec(),
+        ),
+        _ => {
+            let Some((path, mime)) = resource(target, prefix) else {
+                return error(&mut stream, "404 Not Found");
+            };
+            let Some((mut size, mut body)) =
+                read_asset(workspace, &path, head && mime != HTML, stop)
+            else {
+                return error(&mut stream, "404 Not Found");
+            };
+            if mime == HTML && std::str::from_utf8(&body).is_ok() {
+                write!(
+                    body,
+                    "\n<script defer src=\"{prefix}.nexo-reload.js\" data-generation=\"{revision}\"></script>"
+                )?;
+                size = body.len() as u64;
+            }
+            (mime, size, body)
+        }
     };
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -285,6 +371,9 @@ fn serve(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'; base-uri 'self'; worker-src 'none'\r\n\r\n"
     )?;
+    if head {
+        return Ok(());
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut rest = &body[..];
     while !rest.is_empty() && !stop.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -344,16 +433,77 @@ mod tests {
         assert!(s.running() && s.address.ip().is_loopback());
         let bytes = fetch(&s, "");
         assert!(bytes.starts_with(b"HTTP/1.1 200"));
-        assert!(bytes.ends_with(b"\r\n\r\nhola"));
+        assert!(bytes.windows(9).any(|part| part == b"\r\n\r\nhola\n"));
         fs::write(root.path().join("index.html"), "nuevo").unwrap();
-        assert!(fetch(&s, "index.html?a=1").ends_with(b"nuevo"));
+        let get = fetch(&s, "index.html?a=1");
+        let get = String::from_utf8(get).unwrap();
+        let (_, body) = get.split_once("\r\n\r\n").unwrap();
+        assert!(body.starts_with("nuevo\n"));
         let head = request(&s, "HEAD", prefix(&s), &s.address.to_string());
         let text = String::from_utf8(head).unwrap();
-        assert!(text.contains("Content-Length: 5\r\n") && text.ends_with("\r\n\r\n"));
+        assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(text.ends_with("\r\n\r\n"));
         fs::create_dir(root.path().join("img")).unwrap();
         fs::write(root.path().join("img/í cono.png"), [0, 255, 1]).unwrap();
         assert!(fetch(&s, "img/%C3%AD%20cono.png").ends_with(&[0, 255, 1]));
         s.stop().unwrap();
+    }
+    #[test]
+    fn reload_tracks_real_changes_with_session_scope() {
+        let (root, _workspace, server) = setup();
+        let css = root.path().join("site.css");
+        fs::write(&css, "body {}").unwrap();
+        // Restart so both fixtures exist before the baseline scan.
+        server.stop().unwrap();
+        let server = _workspace.start_preview(0).unwrap();
+        let generation = || {
+            let response = String::from_utf8(fetch(&server, ".nexo-reload")).unwrap();
+            response
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1
+                .parse::<u64>()
+                .unwrap()
+        };
+        let wait_after = |previous| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let current = generation();
+                if current > previous {
+                    break current;
+                }
+                assert!(Instant::now() < deadline, "unchanged generation {current}");
+                thread::sleep(Duration::from_millis(60));
+            }
+        };
+        assert_eq!(wait_after(0), 1);
+        let html = String::from_utf8(fetch(&server, "")).unwrap();
+        assert!(html.contains(&format!(
+            "src=\"{}.nexo-reload.js\" data-generation=\"1\"",
+            prefix(&server)
+        )));
+        assert_eq!(generation(), 1);
+        assert!(fetch(&server, ".nexo-reload.js").ends_with(RELOAD_SCRIPT));
+        let host = server.address.to_string();
+        assert!(request(&server, "GET", "/wrong/.nexo-reload", &host).starts_with(b"HTTP/1.1 404"));
+        let route = format!("{}.nexo-reload", prefix(&server));
+        assert!(request(&server, "GET", &route, "example.org").starts_with(b"HTTP/1.1 400"));
+
+        fs::write(&css, "body { color: blue }").unwrap();
+        let css_generation = wait_after(1);
+        fs::write(root.path().join("index.html"), "<p>Updated</p>").unwrap();
+        wait_after(css_generation);
+        thread::scope(|scope| {
+            for _ in 0..WORKERS * 2 {
+                scope.spawn(|| assert!(generation() > 1));
+            }
+            assert!(fetch(&server, "site.css").ends_with(b"body { color: blue }"));
+        });
+        assert_eq!(
+            fs::read(root.path().join("index.html")).unwrap(),
+            b"<p>Updated</p>"
+        );
+        server.stop().unwrap();
     }
     #[test]
     fn rejects_wrong_authority_session_and_methods() {
