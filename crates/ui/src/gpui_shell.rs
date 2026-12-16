@@ -8283,6 +8283,14 @@ impl NexoShellView {
                     cx.notify();
                     return;
                 };
+                if let Some(path) = cur_tab.relative_path.as_deref()
+                    && view.is_path_blocked_by_explorer_mutation(path)
+                {
+                    view.status_notice =
+                        Some("Hay una mutación del explorador en curso sobre ese archivo.".into());
+                    cx.notify();
+                    return;
+                }
 
                 let live_rev = cur_ed.read(cx).model.revision();
                 let current_version = FormatVersion {
@@ -8293,6 +8301,7 @@ impl NexoShellView {
                     request_id: job.version.request_id,
                 };
 
+                let mut fallback_to_original = false;
                 match result {
                     Ok(fmt_res) => match fmt_res.into_edit(current_version) {
                         Ok(Some(edit)) => {
@@ -8320,6 +8329,7 @@ impl NexoShellView {
                                     }
                                 }
                                 Err(err) => {
+                                    fallback_to_original = true;
                                     let msg = describe_service_error(&err).to_string();
                                     view.formatter_ui.last_error = Some(msg.clone());
                                     view.status_notice = Some(msg);
@@ -8336,22 +8346,32 @@ impl NexoShellView {
                             }
                         }
                         Err(err) => {
+                            fallback_to_original = true;
                             let msg = describe_format_error(&err);
                             view.formatter_ui.last_error = Some(msg.clone());
                             view.status_notice = Some(msg);
                         }
                     },
                     Err(FormatError::ApprovalRequired) => {
+                        fallback_to_original = true;
                         let msg = describe_format_error(&FormatError::ApprovalRequired);
                         view.formatter_ui.last_error = Some(msg.clone());
                         view.status_notice = Some(msg);
                         view.open_formatter_approval_dialog(provider, cx);
                     }
                     Err(err) => {
+                        fallback_to_original = true;
                         let msg = describe_format_error(&err);
                         view.formatter_ui.last_error = Some(msg.clone());
                         view.status_notice = Some(msg);
                     }
+                }
+                if fallback_to_original
+                    && job.save_after
+                    && current_version == job.version
+                    && !cur_ed.read(cx).model.has_active_ime()
+                {
+                    view.save_tab_direct(job.tab_id, job.close_after_save, cx);
                 }
                 cx.notify();
             });
@@ -10998,6 +11018,7 @@ mod tests {
             stale_preserved: bool,
             formatted_ok: bool,
             undo_ok: bool,
+            saved_original: bool,
             approve_calls: usize,
         }
         let outcome_slot: Arc<Mutex<Option<FormatterGpuiOutcome>>> = Arc::new(Mutex::new(None));
@@ -11039,6 +11060,7 @@ mod tests {
                 let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
 
                 let async_service = Arc::clone(&service);
+                let async_backend = Arc::clone(&backend);
                 cx.spawn(async move |cx| {
                     for _ in 0..40 {
                         cx.background_executor()
@@ -11189,11 +11211,33 @@ mod tests {
                         })
                         .unwrap_or((false, false));
 
+                    // An unapproved provider must not swallow a requested save.
+                    async_service.approved.store(false, Ordering::SeqCst);
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.formatter_ui.format_on_save = true;
+                        shell.save_tab(shell.tabs.active.unwrap(), false, cx);
+                    });
+                    let mut saved_original = false;
+                    for _ in 0..80 {
+                        if async_backend
+                            .read(Path::new("src/app.ts"))
+                            .is_ok_and(|opened| {
+                                opened.text == "// edited\nconst  x =  1;\nconst  café =  2;\n"
+                            })
+                        {
+                            saved_original = true;
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                    }
                     let calls = async_service.approve_calls.load(Ordering::SeqCst);
                     *outcome_capture.lock().unwrap() = Some(FormatterGpuiOutcome {
                         stale_preserved,
                         formatted_ok,
                         undo_ok,
+                        saved_original,
                         approve_calls: calls,
                     });
                     cx.update(|cx| cx.quit()).ok();
@@ -11207,6 +11251,7 @@ mod tests {
                 stale_preserved: true,
                 formatted_ok: true,
                 undo_ok: true,
+                saved_original: true,
                 approve_calls: 1,
             })
         );
