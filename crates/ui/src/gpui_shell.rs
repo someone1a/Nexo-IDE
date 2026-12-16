@@ -25,7 +25,7 @@ use nexo_contracts::{DocumentId, Revision, WorkspaceId};
 use crate::assets::{NexoAssets, icon_for_filename};
 use crate::explorer::{
     ExplorerState, InMemoryWorkspaceBackend, OpenedWorkspaceFile, WorkspaceBackend,
-    WorkspaceEntryKind, WorkspaceTreeUpdate, collect_workspace_file_paths,
+    WorkspaceEntryKind, WorkspaceTreeUpdate, collect_workspace_file_paths_checked,
     fetch_directory_snapshot, normalize_rel_display, path_is_inside_recovery,
 };
 use crate::explorer_mutations_ui::{
@@ -69,6 +69,11 @@ actions!(
         TogglePrimarySidebar,
         ToggleBottomPanel,
         ToggleSecondarySidebar,
+        ResizePrimaryGrow,
+        ResizePrimaryShrink,
+        ResizeBottomGrow,
+        ResizeBottomShrink,
+        ResetSplitters,
         FocusNextZone,
         FocusPrevZone,
         TabNext,
@@ -1064,6 +1069,8 @@ pub struct NexoShellView {
     status_notice: Option<String>,
     dragging: Option<DragSplitter>,
     resize_events: usize,
+    settings_focus: FocusHandle,
+    settings_selected_idx: usize,
 }
 
 impl Drop for NexoShellView {
@@ -1301,6 +1308,8 @@ impl NexoShellView {
             status_notice: empty_notice,
             dragging: None,
             resize_events: 0,
+            settings_focus: cx.focus_handle(),
+            settings_selected_idx: 0,
         };
 
         if view.backend.is_some() {
@@ -1809,6 +1818,12 @@ impl NexoShellView {
             }
             return;
         }
+        if self.state.focus_zone == FocusZone::PrimarySidebar
+            && self.state.active_sidebar == SidebarView::Settings
+        {
+            window.focus(&self.settings_focus);
+            return;
+        }
         if self.state.focus_zone == FocusZone::BottomPanel
             && self.state.active_bottom_tab == BottomTab::Terminal
             && let Some(panel) = &self.terminal
@@ -1928,15 +1943,27 @@ impl NexoShellView {
             return;
         };
         let expected_ws = (backend.workspace_id(), self.workspace_epoch);
-        let task = cx
-            .background_spawn(async move { collect_workspace_file_paths(backend.as_ref(), 4096) });
+        let task = cx.background_spawn(async move {
+            collect_workspace_file_paths_checked(backend.as_ref(), 4096)
+        });
         cx.spawn(async move |this, cx| {
-            let files = task.await;
+            let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 if !view.is_workspace_current(expected_ws) || qo_seq != view.quick_open_seq {
                     return;
                 }
-                view.quick_open_files = files;
+                match result {
+                    Ok(files) => {
+                        view.quick_open_files = files;
+                    }
+                    Err(err) => {
+                        let msg = describe_service_error(&err).to_string();
+                        view.explorer.last_error = Some(msg.clone());
+                        view.status_notice = Some(format!(
+                            "Error al actualizar Quick Open; se conserva la instantánea previa: {msg}"
+                        ));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -2962,6 +2989,12 @@ impl NexoShellView {
             IdeCommandId::TogglePrimarySidebar => self.state.toggle_primary_sidebar(),
             IdeCommandId::ToggleBottomPanel => self.state.toggle_bottom_panel(),
             IdeCommandId::ToggleSecondarySidebar => self.state.toggle_secondary_sidebar(),
+            IdeCommandId::ResetSplitters => {
+                self.state.reset_splitter(SplitterTarget::PrimarySidebar);
+                self.state.reset_splitter(SplitterTarget::SecondarySidebar);
+                self.state.reset_splitter(SplitterTarget::BottomPanel);
+                self.status_notice = Some("Divisores restablecidos.".into());
+            }
             IdeCommandId::FocusNextZone => {
                 self.state.cycle_focus(true);
             }
@@ -3069,6 +3102,70 @@ impl NexoShellView {
             self.state.effective_secondary_open(),
             self.state.focus_zone
         );
+        cx.notify();
+    }
+
+    fn on_resize_primary_grow(
+        &mut self,
+        _: &ResizePrimaryGrow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.effective_primary_open() {
+            let next = self.state.primary_width + 24.0;
+            self.state
+                .resize_splitter(SplitterTarget::PrimarySidebar, next);
+            cx.notify();
+        }
+    }
+
+    fn on_resize_primary_shrink(
+        &mut self,
+        _: &ResizePrimaryShrink,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.effective_primary_open() {
+            let next = self.state.primary_width - 24.0;
+            self.state
+                .resize_splitter(SplitterTarget::PrimarySidebar, next);
+            cx.notify();
+        }
+    }
+
+    fn on_resize_bottom_grow(
+        &mut self,
+        _: &ResizeBottomGrow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.effective_bottom_open() {
+            let next = self.state.bottom_height + 24.0;
+            self.state
+                .resize_splitter(SplitterTarget::BottomPanel, next);
+            cx.notify();
+        }
+    }
+
+    fn on_resize_bottom_shrink(
+        &mut self,
+        _: &ResizeBottomShrink,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.effective_bottom_open() {
+            let next = self.state.bottom_height - 24.0;
+            self.state
+                .resize_splitter(SplitterTarget::BottomPanel, next);
+            cx.notify();
+        }
+    }
+
+    fn on_reset_splitters(&mut self, _: &ResetSplitters, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.reset_splitter(SplitterTarget::PrimarySidebar);
+        self.state.reset_splitter(SplitterTarget::SecondarySidebar);
+        self.state.reset_splitter(SplitterTarget::BottomPanel);
+        self.status_notice = Some("Divisores restablecidos.".into());
         cx.notify();
     }
 
@@ -3242,6 +3339,10 @@ impl NexoShellView {
             return;
         }
         if closed {
+            self.focus_active_zone(w, cx);
+            cx.notify();
+        } else if self.state.focus_zone != FocusZone::EditorArea {
+            self.state.focus_zone = FocusZone::EditorArea;
             self.focus_active_zone(w, cx);
             cx.notify();
         }
@@ -3830,6 +3931,55 @@ impl NexoShellView {
                 }
             };
             div()
+                .id("settings-panel-body")
+                .when(view == SidebarView::Settings, |el| {
+                    el.track_focus(&self.settings_focus)
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "up" => {
+                                    this.settings_selected_idx =
+                                        this.settings_selected_idx.saturating_sub(1);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "down" => {
+                                    this.settings_selected_idx =
+                                        (this.settings_selected_idx + 1).min(4);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "enter" | "space" => {
+                                    match this.settings_selected_idx {
+                                        0..=2 => {
+                                            let id = ThemeId::ALL[this.settings_selected_idx];
+                                            this.apply_theme_id(id, true, cx);
+                                        }
+                                        3 => {
+                                            let next = this.formatter_ui.toggle_provider();
+                                            this.status_notice = Some(format!(
+                                                "Proveedor de formato activo: {}.",
+                                                provider_label(next)
+                                            ));
+                                            cx.notify();
+                                        }
+                                        _ => {
+                                            this.formatter_ui.format_on_save =
+                                                !this.formatter_ui.format_on_save;
+                                            cx.notify();
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                }
+                                "escape" => {
+                                    this.state.focus_zone = FocusZone::EditorArea;
+                                    this.focus_active_zone(w, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                _ => {}
+                            }
+                        }))
+                })
                 .flex_1()
                 .p(px(12.))
                 .flex()
@@ -3843,16 +3993,18 @@ impl NexoShellView {
                         div()
                             .text_size(px(11.))
                             .text_color(t.fg_muted.to_gpui())
-                            .child("Tema activo"),
+                            .child("Tema activo (↑/↓ y Enter)"),
                     );
                     for (idx, theme_id) in ThemeId::ALL.into_iter().enumerate() {
-                        let selected = self.state.theme_id == theme_id;
+                        let active = self.state.theme_id == theme_id;
+                        let focused = self.settings_selected_idx == idx;
                         theme_box = theme_box.child(self.render_small_button(
                             ("sidebar-theme", idx),
                             theme_id.display_name(),
-                            selected,
+                            active || focused,
                             false,
                             cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                this.settings_selected_idx = idx;
                                 this.apply_theme_id(theme_id, true, cx);
                             }),
                         ));
@@ -3881,7 +4033,9 @@ impl NexoShellView {
             FocusZone::PrimarySidebar,
             div()
                 .id("primary-sidebar")
-                .key_context("NexoExplorer")
+                .when(view == SidebarView::Explorer, |el| {
+                    el.key_context("NexoExplorer")
+                })
                 .track_focus(&self.handles.primary)
                 .on_action(cx.listener(Self::on_tree_up))
                 .on_action(cx.listener(Self::on_tree_down))
@@ -9299,6 +9453,11 @@ impl Render for NexoShellView {
             .on_action(cx.listener(Self::on_toggle_primary))
             .on_action(cx.listener(Self::on_toggle_bottom))
             .on_action(cx.listener(Self::on_toggle_secondary))
+            .on_action(cx.listener(Self::on_resize_primary_grow))
+            .on_action(cx.listener(Self::on_resize_primary_shrink))
+            .on_action(cx.listener(Self::on_resize_bottom_grow))
+            .on_action(cx.listener(Self::on_resize_bottom_shrink))
+            .on_action(cx.listener(Self::on_reset_splitters))
             .on_action(cx.listener(Self::on_focus_next_zone))
             .on_action(cx.listener(Self::on_focus_prev_zone))
             .on_action(cx.listener(Self::on_tab_next))
@@ -9404,6 +9563,11 @@ fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("ctrl-b", TogglePrimarySidebar, None),
         KeyBinding::new("ctrl-j", ToggleBottomPanel, None),
         KeyBinding::new("ctrl-alt-b", ToggleSecondarySidebar, None),
+        KeyBinding::new("ctrl-alt-right", ResizePrimaryGrow, None),
+        KeyBinding::new("ctrl-alt-left", ResizePrimaryShrink, None),
+        KeyBinding::new("ctrl-alt-up", ResizeBottomGrow, None),
+        KeyBinding::new("ctrl-alt-down", ResizeBottomShrink, None),
+        KeyBinding::new("ctrl-alt-0", ResetSplitters, None),
         KeyBinding::new("f6", FocusNextZone, None),
         KeyBinding::new("shift-f6", FocusPrevZone, None),
         KeyBinding::new("tab", TabNext, None),
@@ -11656,6 +11820,295 @@ mod tests {
                 has_backend: true,
                 workspace_name: "reopened-ws".to_string(),
                 open_calls: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn gpui_quick_open_preserves_snapshot_revalidates_cancels_watch_and_keyboard_a11y() {
+        use crate::explorer::{SaveFailure, SaveOutcome, WorkspaceEntry, WorkspaceTreeWatch};
+        use gpui::Keystroke;
+        use nexo_contracts::ServiceError;
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyQuickOpenBackend {
+            id: WorkspaceId,
+            inner: InMemoryWorkspaceBackend,
+            fail_entries: AtomicBool,
+            drop_watch_count: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        struct DropWatch(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl WorkspaceBackend for FlakyQuickOpenBackend {
+            fn workspace_id(&self) -> WorkspaceId {
+                self.id
+            }
+            fn workspace_name(&self) -> &str {
+                self.inner.workspace_name()
+            }
+            fn entries(&self, relative: &Path) -> Result<Vec<WorkspaceEntry>, ServiceError> {
+                if self.fail_entries.load(Ordering::SeqCst) {
+                    return Err(ServiceError::Io(std::io::ErrorKind::Other));
+                }
+                self.inner.entries(relative)
+            }
+            fn read(&self, relative: &Path) -> Result<OpenedWorkspaceFile, ServiceError> {
+                self.inner.read(relative)
+            }
+            fn save(
+                &self,
+                relative: &Path,
+                expected_baseline: &str,
+                text: String,
+            ) -> Result<SaveOutcome, SaveFailure> {
+                self.inner.save(relative, expected_baseline, text)
+            }
+            fn watch_tree(&self) -> Option<WorkspaceTreeWatch> {
+                let guard = DropWatch(Arc::clone(&self.drop_watch_count));
+                Some(Box::new(move || {
+                    let _keep = &guard;
+                    None
+                }))
+            }
+        }
+
+        let watch_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner_a = InMemoryWorkspaceBackend::empty("ws-a22-alpha");
+        inner_a.insert_file("src/alpha.ts", "export const a = 1;");
+        inner_a.insert_file("src/beta.ts", "export const b = 2;");
+        let backend_a = Arc::new(FlakyQuickOpenBackend {
+            id: WorkspaceId(2201),
+            inner: inner_a,
+            fail_entries: AtomicBool::new(false),
+            drop_watch_count: Arc::clone(&watch_drops),
+        });
+        let backend_b = Arc::new(InMemoryWorkspaceBackend::empty("ws-a22-beta"));
+        backend_b.insert_file("src/gamma.ts", "export const g = 3;");
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct A022Summary {
+            kept_snapshot_on_err: bool,
+            revalidated_missing: bool,
+            keyboard_splitter_ok: bool,
+            settings_theme_ok: bool,
+            escape_returned_editor: bool,
+            switched_watch_canceled: bool,
+        }
+        let outcome: Arc<Mutex<Option<A022Summary>>> = Arc::new(Mutex::new(None));
+        let outcome_capture = Arc::clone(&outcome);
+        let b_switch = Arc::clone(&backend_b);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.initial_backend = Some(backend_a.clone());
+                let switch_dir = std::env::temp_dir().join("nexo-a022-switch");
+                let _ = std::fs::create_dir_all(&switch_dir);
+                cfg.open_workspace = Some(Arc::new(move |_| {
+                    Ok(LoadedWorkspaceLaunch {
+                        canonical_root: switch_dir.clone(),
+                        backend: b_switch.clone(),
+                        restored: RestoredWorkspaceState::default(),
+                        on_persist_state: None,
+                    })
+                }));
+
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(view.clone());
+                            view
+                        },
+                    )
+                    .expect("open offscreen window");
+                let view = view_slot.lock().unwrap().take().expect("view");
+                let any_window: gpui::AnyWindowHandle = window.into();
+
+                // Keyboard splitters, Settings theme navigation, and Escape returning focus to EditorArea.
+                let keyboard_summary = cx
+                    .update_window(any_window, |_, w, cx| {
+                        view.update(cx, |shell, cx| {
+                            shell.state.apply_viewport(1280.0, 780.0);
+                            shell.state.primary_width = 260.0;
+                            cx.notify();
+                        });
+                        let _ = w.draw(cx);
+                        let before_w = view.read(cx).state.primary_width;
+                        let grow_ok =
+                            w.dispatch_keystroke(Keystroke::parse("ctrl-alt-right").unwrap(), cx);
+                        let grown_w = view.read(cx).state.primary_width;
+                        let reset_ok =
+                            w.dispatch_keystroke(Keystroke::parse("ctrl-alt-0").unwrap(), cx);
+                        let reset_w = view.read(cx).state.primary_width;
+                        let keyboard_splitter_ok = grow_ok
+                            && reset_ok
+                            && grown_w > before_w
+                            && (reset_w - before_w).abs() < 0.1;
+
+                        view.update(cx, |shell, cx| {
+                            shell.state.active_sidebar = SidebarView::Settings;
+                            shell.state.focus_zone = FocusZone::PrimarySidebar;
+                            cx.notify();
+                        });
+                        let _ = w.draw(cx);
+                        view.update(cx, |shell, cx| shell.focus_active_zone(w, cx));
+                        let _ = w.draw(cx);
+                        let down_ok = w.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx);
+                        let enter_ok = w.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+                        let theme_now = view.read(cx).state.theme_id;
+                        let settings_theme_ok =
+                            down_ok && enter_ok && theme_now == ThemeId::Daylight;
+
+                        let _ = w.draw(cx);
+                        let esc_ok = w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+                        let fz_now = view.read(cx).state.focus_zone;
+                        let escape_returned_editor = esc_ok && fz_now == FocusZone::EditorArea;
+
+                        (
+                            keyboard_splitter_ok,
+                            settings_theme_ok,
+                            escape_returned_editor,
+                        )
+                    })
+                    .unwrap_or((false, false, false));
+
+                let b_a_err = Arc::clone(&backend_a);
+                cx.spawn(async move |cx| {
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| view.read(cx).quick_open_files.len() == 2)
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+
+                    // 1) Transient scan error preserves last valid Quick Open snapshot.
+                    b_a_err.fail_entries.store(true, Ordering::SeqCst);
+                    let _ = window.update(cx, |shell, _, cx| shell.refresh_quick_open_index(cx));
+                    for _ in 0..30 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| view.read(cx).explorer.last_error.is_some())
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let kept_snapshot_on_err = cx
+                        .update(|cx| view.read(cx).quick_open_files.len() == 2)
+                        .unwrap_or(false);
+
+                    // 2) Revalidate Quick Open open path when file is missing on disk; open valid file.
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.open_workspace_file(PathBuf::from("src/deleted.ts"), false, true, cx);
+                    });
+                    for _ in 0..20 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    let revalidated_missing = cx
+                        .update(|cx| {
+                            view.read(cx).tabs.tabs.is_empty()
+                                && view.read(cx).explorer.last_error.is_some()
+                        })
+                        .unwrap_or(false);
+
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.open_workspace_file(PathBuf::from("src/alpha.ts"), false, true, cx);
+                    });
+                    for _ in 0..20 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| !view.read(cx).tabs.tabs.is_empty())
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+
+                    let (keyboard_splitter_ok, settings_theme_ok, escape_returned_editor) =
+                        keyboard_summary;
+
+                    // 4) Switching workspace cancels previous watcher cleanly.
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.tabs.tabs.clear();
+                        shell.tabs.active = None;
+                        shell.editors.clear();
+                        shell.request_switch_workspace(
+                            std::env::temp_dir().join("nexo-a022-switch"),
+                            cx,
+                        );
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| {
+                                view.read(cx)
+                                    .backend
+                                    .as_ref()
+                                    .is_some_and(|b| b.workspace_id() == WorkspaceId(100))
+                                    || view.read(cx).workspace_display_name() == "ws-a22-beta"
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let switched_watch_canceled = watch_drops.load(Ordering::SeqCst) >= 1
+                        && cx
+                            .update(|cx| view.read(cx).workspace_display_name() == "ws-a22-beta")
+                            .unwrap_or(false);
+
+                    *outcome_capture.lock().unwrap() = Some(A022Summary {
+                        kept_snapshot_on_err,
+                        revalidated_missing,
+                        keyboard_splitter_ok,
+                        settings_theme_ok,
+                        escape_returned_editor,
+                        switched_watch_canceled,
+                    });
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        assert_eq!(
+            outcome.lock().unwrap().as_ref(),
+            Some(&A022Summary {
+                kept_snapshot_on_err: true,
+                revalidated_missing: true,
+                keyboard_splitter_ok: true,
+                settings_theme_ok: true,
+                escape_returned_editor: true,
+                switched_watch_canceled: true,
             })
         );
     }

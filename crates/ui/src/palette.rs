@@ -27,6 +27,7 @@ pub enum IdeCommandId {
     TogglePrimarySidebar,
     ToggleBottomPanel,
     ToggleSecondarySidebar,
+    ResetSplitters,
     FocusNextZone,
     NextDocumentTab,
     PrevDocumentTab,
@@ -106,6 +107,12 @@ pub const IDE_COMMANDS: &[IdeCommandSpec] = &[
         category: "Ver",
         label: "Alternar panel secundario (IA)",
         shortcut: "Ctrl+Alt+B",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::ResetSplitters,
+        category: "Ver",
+        label: "Restablecer divisores de paneles",
+        shortcut: "Ctrl+Alt+0",
     },
     IdeCommandSpec {
         id: IdeCommandId::FocusNextZone,

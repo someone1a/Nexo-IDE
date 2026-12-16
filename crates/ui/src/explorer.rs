@@ -514,10 +514,12 @@ pub fn fetch_directory_snapshot(
 
 /// Traverses regular workspace files off the UI thread for Quick Open indexing.
 /// Skips `.nexo-save-*` recovery directories, `.git`, and symlinks, with bounded limits.
-pub fn collect_workspace_file_paths(
+/// Returns `Err` if listing any visited directory fails so callers can preserve the last valid
+/// snapshot.
+pub fn collect_workspace_file_paths_checked(
     backend: &dyn WorkspaceBackend,
     max_files: usize,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, ServiceError> {
     const MAX_DIRS_VISITED: usize = 512;
     let mut files = Vec::new();
     let mut queue = VecDeque::new();
@@ -530,9 +532,7 @@ pub fn collect_workspace_file_paths(
         }
         dirs_visited += 1;
 
-        let Ok(entries) = backend.entries(&dir) else {
-            continue;
-        };
+        let entries = backend.entries(&dir)?;
         for entry in entries {
             let rel = if dir.as_os_str().is_empty() {
                 PathBuf::from(&entry.name)
@@ -557,7 +557,16 @@ pub fn collect_workspace_file_paths(
     }
 
     files.sort_by_key(|p| normalize_rel_display(p));
-    files
+    Ok(files)
+}
+
+/// Traverses regular workspace files off the UI thread for Quick Open indexing,
+/// returning an empty vector on traversal error.
+pub fn collect_workspace_file_paths(
+    backend: &dyn WorkspaceBackend,
+    max_files: usize,
+) -> Vec<PathBuf> {
+    collect_workspace_file_paths_checked(backend, max_files).unwrap_or_default()
 }
 
 #[derive(Clone, Debug)]
