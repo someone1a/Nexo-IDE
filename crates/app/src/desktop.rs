@@ -21,6 +21,7 @@ use nexo_ui::search::{
     WorkspaceSearchBackend, send_hit_cancellable,
 };
 use nexo_workspace::index::FileIndex;
+use nexo_workspace::live::LiveServer;
 use nexo_workspace::search::{SearchError, SearchQuery};
 use nexo_workspace::{EntryKind, WorkspaceFiles, is_explorer_recovery_name};
 
@@ -80,6 +81,14 @@ impl DesktopWorkspace {
             name,
             state_path,
         })
+    }
+
+    /// Start on a worker. Accept the returned server only if its workspace is still active.
+    /// Stop it on a worker to wait for port release, or drop it to cancel without waiting.
+    pub fn start_live_preview(&self, port: u16) -> io::Result<(WorkspaceId, LiveServer)> {
+        self.files
+            .start_preview(port)
+            .map(|server| (self.id, server))
     }
 
     /// Read persisted state before launch or from a worker.
@@ -405,6 +414,54 @@ impl ExplorerMutations for DesktopWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_live_preview_is_bound_to_the_workspace() {
+        use super::*;
+        use std::{
+            fs,
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpStream},
+            time::Duration,
+        };
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        fs::write(first.path().join("index.html"), "first workspace").unwrap();
+        fs::write(second.path().join("index.html"), "second workspace").unwrap();
+        let first = DesktopWorkspace::open(first.path(), first.path().join("state.json")).unwrap();
+        let second =
+            DesktopWorkspace::open(second.path(), second.path().join("state.json")).unwrap();
+        let (owner, preview) = first.start_live_preview(0).unwrap();
+        assert_eq!(owner, first.workspace_id());
+        assert_ne!(owner, second.workspace_id());
+        let port = preview.port();
+        let host = format!("127.0.0.1:{port}");
+        let base = format!("http://{host}");
+        let target = preview.url().strip_prefix(&base).unwrap();
+        let mut request = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        request
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(request, "GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut response = String::new();
+        request.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            response
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1
+                .starts_with("first workspace")
+        );
+        assert!(
+            matches!(second.start_live_preview(port), Err(error) if error.kind() == io::ErrorKind::AddrInUse)
+        );
+        preview.stop().unwrap();
+        let (owner, replacement) = second.start_live_preview(port).unwrap();
+        assert_eq!(owner, second.workspace_id());
+        replacement.stop().unwrap();
+    }
+
     #[test]
     fn workspace_watch_reports_external_empty_folder_and_generated_file() {
         use std::{
