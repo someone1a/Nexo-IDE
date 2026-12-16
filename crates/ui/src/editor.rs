@@ -10,6 +10,9 @@ use nexo_editor_core::syntax::{Syntax, Version};
 use nexo_editor_core::{DocumentBuffer, EditHistory, Position, Selection};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::emmet::{
+    EmmetLanguage, EmmetOptions, expand_abbreviation, extract_abbreviation_at_cursor,
+};
 use crate::web_editing::{
     WebEditLanguage, WebEditResult, compute_backspace_pair_edit, compute_char_edit,
     compute_enter_edit, compute_toggle_comment,
@@ -61,6 +64,12 @@ pub struct LineSpan {
 }
 
 #[derive(Clone, Debug)]
+struct PendingEmmetStop {
+    bytes_from_end: usize,
+    guard_suffix: String,
+}
+
+#[derive(Clone, Debug)]
 struct ProvisionalComposition {
     origin_anchor: usize,
     origin_head: usize,
@@ -82,6 +91,8 @@ pub struct EditorModel {
     pending_syntax_changes: Vec<ModelChange>,
     pub scroll_top_line: usize,
     pub scroll_x: f32,
+    pending_emmet_stops: Vec<PendingEmmetStop>,
+    pending_emmet_start: usize,
 }
 
 impl EditorModel {
@@ -111,6 +122,8 @@ impl EditorModel {
             pending_syntax_changes: Vec::new(),
             scroll_top_line: 0,
             scroll_x: 0.0,
+            pending_emmet_stops: Vec::new(),
+            pending_emmet_start: 0,
         };
         model.sync_snapshot();
         model
@@ -332,6 +345,7 @@ impl EditorModel {
             self.head = clamped;
         }
         self.preferred_grapheme_col = None;
+        self.pending_emmet_stops.clear();
     }
 
     /// Returns `true` when `range` is ordered, within bounds, and lies on UTF-8 boundaries.
@@ -368,6 +382,7 @@ impl EditorModel {
         self.anchor = 0;
         self.head = self.snapshot.len();
         self.preferred_grapheme_col = None;
+        self.pending_emmet_stops.clear();
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -456,6 +471,7 @@ impl EditorModel {
         if !extend {
             self.anchor = byte;
         }
+        self.pending_emmet_stops.clear();
     }
 
     pub fn insert_text(&mut self, text: &str) -> Result<(), ServiceError> {
@@ -587,6 +603,152 @@ impl EditorModel {
 
     pub fn insert_tab(&mut self) -> Result<(), ServiceError> {
         self.insert_text("    ")
+    }
+
+    /// Maps a [`WebEditLanguage`] to its corresponding [`EmmetLanguage`], when supported.
+    pub fn emmet_language_for_web(lang: WebEditLanguage) -> Option<EmmetLanguage> {
+        match lang {
+            WebEditLanguage::Html => Some(EmmetLanguage::Html),
+            WebEditLanguage::Angular => Some(EmmetLanguage::Angular),
+            WebEditLanguage::React => Some(EmmetLanguage::Jsx),
+            WebEditLanguage::Css => Some(EmmetLanguage::Css),
+            WebEditLanguage::Scss => Some(EmmetLanguage::Scss),
+            WebEditLanguage::JavaScript
+            | WebEditLanguage::TypeScript
+            | WebEditLanguage::Rust
+            | WebEditLanguage::Python
+            | WebEditLanguage::Json
+            | WebEditLanguage::Jsonc
+            | WebEditLanguage::Yaml
+            | WebEditLanguage::Toml
+            | WebEditLanguage::Markdown
+            | WebEditLanguage::Plain => None,
+        }
+    }
+
+    /// Expands an Emmet abbreviation at the cursor (or advances to the next Emmet tab stop)
+    /// when safe, falling back to a literal 4-space tab otherwise.
+    ///
+    /// Returns `Ok(true)` when Emmet handled the Tab (expansion or stop jump), or `Ok(false)`
+    /// when a regular 4-space indent was inserted.
+    pub fn insert_tab_smart(&mut self, lang: WebEditLanguage) -> Result<bool, ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.has_active_ime() {
+            self.insert_tab()?;
+            return Ok(false);
+        }
+        if !self.selection_range().is_empty() {
+            self.pending_emmet_stops.clear();
+            self.insert_tab()?;
+            return Ok(false);
+        }
+        if let Some(emmet_lang) = Self::emmet_language_for_web(lang) {
+            if self.advance_pending_emmet_stop() {
+                return Ok(true);
+            }
+            let pos = self.cursor_position();
+            let line_start = self.lines[pos.line].content.start;
+            let cursor_byte = self.head;
+            let line_before = &self.snapshot[line_start..cursor_byte];
+            if let Some((rel_range, abbr)) = extract_abbreviation_at_cursor(line_before, emmet_lang)
+            {
+                let base_indent: String = line_before
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                let options = EmmetOptions {
+                    indent_unit: "    ".to_string(),
+                    base_indent,
+                    self_closing_slash: emmet_lang == EmmetLanguage::Jsx,
+                };
+                if let Ok(mut expansion) = expand_abbreviation(abbr, emmet_lang, &options) {
+                    if !options.base_indent.is_empty()
+                        && rel_range.start >= options.base_indent.len()
+                        && expansion.text.starts_with(&options.base_indent)
+                    {
+                        let trim = options.base_indent.len();
+                        expansion.text.drain(..trim);
+                        expansion.primary_cursor = expansion.primary_cursor.saturating_sub(trim);
+                        for stop in &mut expansion.tab_stops {
+                            *stop = stop.saturating_sub(trim);
+                        }
+                    }
+
+                    let (expanded_text, primary_cursor, tab_stops) =
+                        if self.line_ending == LineEnding::Crlf {
+                            remap_lf_to_crlf(
+                                &expansion.text,
+                                expansion.primary_cursor,
+                                &expansion.tab_stops,
+                            )
+                        } else {
+                            (
+                                expansion.text,
+                                expansion.primary_cursor,
+                                expansion.tab_stops,
+                            )
+                        };
+
+                    let doc_start = line_start + rel_range.start;
+                    let doc_end = cursor_byte;
+                    self.replace_range_bytes(doc_start..doc_end, &expanded_text)?;
+
+                    let new_len = self.snapshot.len();
+                    let next_cursor = (doc_start + primary_cursor).min(new_len);
+                    let snapped_cursor = if self.snapshot.is_char_boundary(next_cursor) {
+                        next_cursor
+                    } else {
+                        self.snap_byte_to_boundary(next_cursor)
+                    };
+                    self.set_cursor_byte(snapped_cursor, false);
+
+                    self.pending_emmet_start = doc_start;
+                    let doc_end_after = doc_start + expanded_text.len();
+                    self.pending_emmet_stops = tab_stops
+                        .into_iter()
+                        .filter_map(|rel| {
+                            let abs = doc_start + rel;
+                            (abs > snapped_cursor
+                                && abs <= doc_end_after
+                                && self.snapshot.is_char_boundary(abs))
+                            .then(|| PendingEmmetStop {
+                                bytes_from_end: new_len - abs,
+                                guard_suffix: self.snapshot[abs..].chars().take(8).collect(),
+                            })
+                        })
+                        .collect();
+                    return Ok(true);
+                }
+            }
+        }
+
+        self.insert_tab()?;
+        Ok(false)
+    }
+
+    fn advance_pending_emmet_stop(&mut self) -> bool {
+        let cur_len = self.snapshot.len();
+        while !self.pending_emmet_stops.is_empty() {
+            let next = self.pending_emmet_stops.remove(0);
+            let Some(pos) = cur_len.checked_sub(next.bytes_from_end) else {
+                self.pending_emmet_stops.clear();
+                return false;
+            };
+            if pos >= self.pending_emmet_start
+                && pos <= cur_len
+                && self.snapshot.is_char_boundary(pos)
+                && self.snapshot[pos..].starts_with(&next.guard_suffix)
+                && pos > self.head
+            {
+                self.head = pos;
+                self.anchor = pos;
+                self.preferred_grapheme_col = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn backspace(&mut self) -> Result<(), ServiceError> {
@@ -777,6 +939,7 @@ impl EditorModel {
         let old_anchor = self.line_col_at_byte(self.anchor);
         let old_head = self.line_col_at_byte(self.head);
         let next_rev = self.history.apply_transaction(expected_revision, &[edit])?;
+        self.pending_emmet_stops.clear();
         self.marked_range = None;
         self.provisional = None;
         self.sync_snapshot();
@@ -1148,6 +1311,22 @@ impl EditorModel {
     }
 }
 
+fn remap_lf_to_crlf(
+    text: &str,
+    primary_cursor: usize,
+    tab_stops: &[usize],
+) -> (String, usize, Vec<usize>) {
+    fn lf_before(s: &str, byte_idx: usize) -> usize {
+        s[..byte_idx.min(s.len())]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+    }
+    let mapped_cursor = primary_cursor + lf_before(text, primary_cursor);
+    let mapped_stops = tab_stops.iter().map(|&s| s + lf_before(text, s)).collect();
+    (text.replace('\n', "\r\n"), mapped_cursor, mapped_stops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1471,5 +1650,146 @@ mod tests {
         assert_eq!(prior_redo.text(), "aXb");
         assert!(prior_redo.undo().unwrap());
         assert_eq!(prior_redo.text(), "ab");
+    }
+
+    #[test]
+    fn emmet_tab_expands_positions_cursor_handles_crlf_ime_and_atomic_undo() {
+        let mut html = EditorModel::from_text("    ul>li.item$*2");
+        html.set_cursor_byte(html.len_bytes(), false);
+        assert!(html.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(
+            html.text(),
+            "    <ul>\n        <li class=\"item1\"></li>\n        <li class=\"item2\"></li>\n    </ul>"
+        );
+        assert_eq!(
+            html.cursor_byte(),
+            "    <ul>\n        <li class=\"item1\">".len()
+        );
+        assert!(html.undo().unwrap());
+        assert_eq!(html.text(), "    ul>li.item$*2");
+
+        // Tab-stop progression (`a` -> href -> inside </a> -> normal spaces).
+        let mut link = EditorModel::from_text("a");
+        link.set_cursor_byte(1, false);
+        assert!(link.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(link.text(), "<a href=\"\"></a>");
+        assert_eq!(link.cursor_byte(), "<a href=\"".len());
+        link.insert_text("https://nexo.dev").unwrap();
+        assert!(link.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(link.cursor_byte(), "<a href=\"https://nexo.dev\">".len());
+        assert!(!link.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(link.text(), "<a href=\"https://nexo.dev\">    </a>");
+
+        // Angular control-flow shortcut respects base indent without doubling it.
+        let mut ang = EditorModel::from_text("    ngfor");
+        ang.set_cursor_byte(ang.len_bytes(), false);
+        assert!(ang.insert_tab_smart(WebEditLanguage::Angular).unwrap());
+        assert_eq!(
+            ang.text(),
+            "    @for (item of items; track item.id) {\n        \n    }"
+        );
+        assert_eq!(
+            ang.cursor_byte(),
+            "    @for (item of items; track item.id) {\n        ".len()
+        );
+
+        // CRLF preservation + cursor remapping.
+        let mut crlf = EditorModel::from_text("<div>\r\n    p\r\n</div>");
+        crlf.set_cursor_byte("<div>\r\n    p".len(), false);
+        assert!(crlf.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(crlf.text(), "<div>\r\n    <p></p>\r\n</div>");
+        assert_eq!(crlf.cursor_byte(), "<div>\r\n    <p>".len());
+
+        let mut crlf_list = EditorModel::from_text("\r\nul>li");
+        crlf_list.set_cursor_byte("\r\nul>li".len(), false);
+        assert!(crlf_list.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(crlf_list.text(), "\r\n<ul>\r\n    <li></li>\r\n</ul>");
+        assert_eq!(crlf_list.cursor_byte(), "\r\n<ul>\r\n    <li>".len());
+
+        // React JSX emits className and self-closing void tags; CSS/SCSS expand properties.
+        let mut jsx = EditorModel::from_text("img.hero");
+        jsx.set_cursor_byte(jsx.len_bytes(), false);
+        assert!(jsx.insert_tab_smart(WebEditLanguage::React).unwrap());
+        assert_eq!(jsx.text(), "<img className=\"hero\" src=\"\" alt=\"\" />");
+
+        let mut css = EditorModel::from_text("df");
+        css.set_cursor_byte(2, false);
+        assert!(css.insert_tab_smart(WebEditLanguage::Css).unwrap());
+        assert_eq!(css.text(), "display: flex;");
+
+        let mut scss = EditorModel::from_text("p10-20");
+        scss.set_cursor_byte(6, false);
+        assert!(scss.insert_tab_smart(WebEditLanguage::Scss).unwrap());
+        assert_eq!(scss.text(), "padding: 10px 20px;");
+
+        // Active IME composition blocks Emmet expansion and falls back to plain tab.
+        let mut ime = EditorModel::from_text("");
+        ime.replace_and_mark_text_utf16(None, "div", None).unwrap();
+        assert!(!ime.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(ime.text(), "div    ");
+
+        // Plain TS / non-empty selection fallback to literal 4-space tab.
+        let mut ts = EditorModel::from_text("div");
+        ts.set_cursor_byte(3, false);
+        assert!(!ts.insert_tab_smart(WebEditLanguage::TypeScript).unwrap());
+        assert_eq!(ts.text(), "div    ");
+
+        let mut sel = EditorModel::from_text("div");
+        sel.set_cursor_byte(0, false);
+        sel.set_cursor_byte(3, true);
+        assert!(!sel.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(sel.text(), "    ");
+
+        // HTML5 `!` boilerplate places cursor inside `<body>` and reverts atomically.
+        let mut doc = EditorModel::from_text("!");
+        doc.set_cursor_byte(1, false);
+        assert!(doc.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert!(doc.text().contains("<!DOCTYPE html>"));
+        assert!(doc.text().contains("<body>\n    \n</body>"));
+        assert_eq!(
+            &doc.text()[doc.cursor_byte()..doc.cursor_byte() + "\n</body>".len()],
+            "\n</body>"
+        );
+        assert!(doc.undo().unwrap());
+        assert_eq!(doc.text(), "!");
+    }
+
+    #[test]
+    fn emmet_tabs_keep_utf8_boundaries_and_invalidate_after_formatting() {
+        let abbreviation = "a+div{🚀🚀🚀🚀}";
+        let mut unicode = EditorModel::from_text(abbreviation);
+        unicode.set_cursor_byte(abbreviation.len(), false);
+        assert!(unicode.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(unicode.text(), "<a href=\"\"></a>\n<div>🚀🚀🚀🚀</div>");
+        assert!(unicode.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert_eq!(unicode.cursor_byte(), "<a href=\"\">".len());
+        assert!(unicode.undo().unwrap());
+        assert_eq!(unicode.text(), abbreviation);
+
+        let mut list = EditorModel::from_text("ul>li*2");
+        list.set_cursor_byte(list.len_bytes(), false);
+        assert!(list.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        list.insert_text("span").unwrap();
+        assert!(list.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert!(list.text().contains("<li>span</li>"));
+        assert_eq!(list.cursor_byte(), list.text().rfind("</li>").unwrap());
+
+        let mut link = EditorModel::from_text("a");
+        link.set_cursor_byte(1, false);
+        assert!(link.insert_tab_smart(WebEditLanguage::Html).unwrap());
+        assert!(!link.pending_emmet_stops.is_empty());
+        let revision = link.revision();
+        let end = link.len_bytes();
+        assert!(
+            link.apply_format_edit(
+                revision,
+                Edit {
+                    range: TextRange(end..end),
+                    replacement: "\n".into(),
+                }
+            )
+            .unwrap()
+        );
+        assert!(link.pending_emmet_stops.is_empty());
     }
 }

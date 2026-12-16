@@ -296,7 +296,7 @@ impl EditorView {
     }
 
     fn insert_tab(&mut self, _: &InsertTab, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.model.is_read_only() && self.model.insert_tab().is_ok() {
+        if !self.model.is_read_only() && self.model.insert_tab_smart(self.web_lang).is_ok() {
             self.after_edit(cx);
         }
     }
@@ -1362,6 +1362,58 @@ mod tests {
                 assert!(view.marked_text_range(window, cx).is_none());
                 assert_eq!(view.model.text(), "a🚀b");
             });
+
+            // Row 8: Emmet Tab expansion across HTML, Angular, TSX, SCSS, atomic Ctrl+Z undo & IME guard.
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("src/app/app.component.html")));
+                view.model = EditorModel::from_text("    ul>li*2");
+                view.model.set_cursor_byte("    ul>li*2".len(), false);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            assert_eq!(
+                editor.read(cx).model.text(),
+                "    <ul>\n        <li></li>\n        <li></li>\n    </ul>"
+            );
+            assert_eq!(
+                editor.read(cx).model.cursor_byte(),
+                "    <ul>\n        <li>".len()
+            );
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "    ul>li*2");
+
+            editor.update(cx, |view, _| {
+                view.model = EditorModel::from_text("ngif");
+                view.model.set_cursor_byte(4, false);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "@if (condition) {\n    \n}");
+
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("card.tsx")));
+                view.model = EditorModel::from_text("div.card");
+                view.model.set_cursor_byte("div.card".len(), false);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            assert_eq!(
+                editor.read(cx).model.text(),
+                "<div className=\"card\"></div>"
+            );
+
+            editor.update(cx, |view, _| {
+                view.set_document_path(Some(Path::new("styles.scss")));
+                view.model = EditorModel::from_text("df");
+                view.model.set_cursor_byte(2, false);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "display: flex;");
+
+            editor.update(cx, |view, cx| {
+                view.set_document_path(Some(Path::new("index.html")));
+                view.model = EditorModel::from_text("");
+                view.replace_and_mark_text_in_range(None, "div", None, window, cx);
+            });
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "div    ");
         });
     }
 }
