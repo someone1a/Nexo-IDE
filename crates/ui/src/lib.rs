@@ -20,6 +20,7 @@ pub mod formatter_ui;
 pub mod gpui_editor;
 pub mod gpui_shell;
 pub mod gpui_terminal;
+pub mod live_server_ui;
 pub mod palette;
 pub mod path_completion_ui;
 pub mod recent_ui;

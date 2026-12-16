@@ -40,6 +40,9 @@ use crate::formatter_ui::{
     provider_label,
 };
 use crate::gpui_editor::{EditorView, bind_editor_keys};
+use crate::live_server_ui::{
+    FinishStartOutcome, FinishStopOutcome, LiveServerStatus, LiveServerUiState,
+};
 use crate::palette::{
     IdeCommandId, PaletteEntry, PaletteMode, PaletteState, WorkspaceSwitchPrompt,
 };
@@ -101,6 +104,8 @@ actions!(
         TreeHome,
         TreeEnd,
         TreeOpen,
+        ToggleLiveServer,
+        OpenLiveServerBrowser,
         Quit,
     ]
 );
@@ -210,6 +215,8 @@ pub type StatePersistCallback =
     Arc<dyn Fn(ShellPersistedState) -> Result<(), String> + Send + Sync>;
 
 pub type WorkspaceAcceptedCallback = Arc<dyn Fn(PathBuf) + Send + Sync>;
+
+pub type LiveUrlOpenerCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Production and demo launch configuration for `NexoShellView` and `run_shell_with_config`.
 #[derive(Clone)]
@@ -1071,10 +1078,13 @@ pub struct NexoShellView {
     resize_events: usize,
     settings_focus: FocusHandle,
     settings_selected_idx: usize,
+    live_server: LiveServerUiState,
+    live_url_opener: Option<LiveUrlOpenerCallback>,
 }
 
 impl Drop for NexoShellView {
     fn drop(&mut self) {
+        self.live_server.cancel_immediate();
         self.search.cancel_active();
         let _ = self
             .persist_queue
@@ -1310,6 +1320,8 @@ impl NexoShellView {
             resize_events: 0,
             settings_focus: cx.focus_handle(),
             settings_selected_idx: 0,
+            live_server: LiveServerUiState::default(),
+            live_url_opener: None,
         };
 
         if view.backend.is_some() {
@@ -2900,6 +2912,7 @@ impl NexoShellView {
         self.backend = Some(loaded.backend);
         self.workspace_root = Some(loaded.canonical_root.clone());
         self.formatter_ui.cancel_for_workspace_switch();
+        self.cancel_live_server_on_switch(cx);
         self.persist_state_cb = loaded.on_persist_state;
         self.tabs = TabManager::new();
         self.editors.clear();
@@ -3045,6 +3058,9 @@ impl NexoShellView {
                     "Format on Save desactivado.".into()
                 });
             }
+            IdeCommandId::LiveServerToggle => self.toggle_live_server(cx),
+            IdeCommandId::LiveServerStop => self.stop_live_server(cx),
+            IdeCommandId::LiveServerOpenBrowser => self.open_live_server_in_browser(cx),
         }
         self.focus_active_zone(window, cx);
         cx.notify();
@@ -3177,6 +3193,24 @@ impl NexoShellView {
         self.state.reset_splitter(SplitterTarget::BottomPanel);
         self.status_notice = Some("Divisores restablecidos.".into());
         cx.notify();
+    }
+
+    fn on_toggle_live_server(
+        &mut self,
+        _: &ToggleLiveServer,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_live_server(cx);
+    }
+
+    fn on_open_live_server_browser(
+        &mut self,
+        _: &OpenLiveServerBrowser,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_live_server_in_browser(cx);
     }
 
     fn on_focus_next_zone(&mut self, _: &FocusNextZone, w: &mut Window, cx: &mut Context<Self>) {
@@ -6989,6 +7023,7 @@ impl NexoShellView {
                     .child(format!("Ln {ln}, Col {col}"))
                     .child(eol)
                     .child("UTF-8")
+                    .child(self.render_live_server_status_pill(cx))
                     .child(self.render_formatter_status_pill(cx))
                     .child(dirty_label)
                     .child(format!("DPI {:.0}%", scale * 100.0))
@@ -8920,6 +8955,217 @@ impl NexoShellView {
             .into_any_element()
     }
 
+    pub fn set_live_url_opener(&mut self, opener: Option<LiveUrlOpenerCallback>) {
+        self.live_url_opener = opener;
+    }
+
+    pub fn toggle_live_server(&mut self, cx: &mut Context<Self>) {
+        if self.live_server.is_running() {
+            self.stop_live_server(cx);
+        } else if !self.live_server.is_busy() {
+            self.start_live_server(cx);
+        }
+    }
+
+    pub fn start_live_server(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            let msg = "Abre un workspace antes de iniciar Live Server.".to_string();
+            self.live_server.status = LiveServerStatus::Error(msg.clone());
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        };
+        if backend.live_preview_backend().is_none() {
+            let msg = "Este workspace no expone servidor Live Server.".to_string();
+            self.live_server.status = LiveServerStatus::Error(msg.clone());
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        };
+        let expected_ws = (backend.workspace_id(), self.workspace_epoch);
+        let Some((seq, port)) = self.live_server.begin_start() else {
+            return;
+        };
+        self.status_notice = Some("Iniciando Live Server local…".into());
+        cx.notify();
+
+        let task = cx.background_spawn(async move {
+            match backend.live_preview_backend() {
+                Some(bridge) => bridge.start_live_preview(port),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "puente Live Server no disponible",
+                )),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let stale_handle = this
+                .update(cx, |view, cx| {
+                    let current = view.current_workspace_token();
+                    let stale =
+                        match view
+                            .live_server
+                            .finish_start(seq, expected_ws, current, result)
+                        {
+                            FinishStartOutcome::Started { port, auto_reload } => {
+                                view.status_notice = Some(if auto_reload {
+                                    format!(
+                                        "Live Server activo en puerto :{port} (recarga automática)."
+                                    )
+                                } else {
+                                    format!("Live Server activo en puerto :{port}.")
+                                });
+                                None
+                            }
+                            FinishStartOutcome::Failed(msg) => {
+                                view.status_notice = Some(msg);
+                                None
+                            }
+                            FinishStartOutcome::IgnoredStale { stale_handle } => stale_handle,
+                        };
+                    cx.notify();
+                    stale
+                })
+                .ok()
+                .flatten();
+            if let Some(handle) = stale_handle {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _ = handle.stop();
+                    })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn stop_live_server(&mut self, cx: &mut Context<Self>) {
+        let Some((seq, port, handle)) = self.live_server.begin_stop() else {
+            if !self.live_server.is_busy() {
+                self.live_server.status = LiveServerStatus::Stopped;
+                self.status_notice = Some("Live Server detenido.".into());
+                cx.notify();
+            }
+            return;
+        };
+        self.status_notice = Some(format!("Deteniendo Live Server (:{port})…"));
+        cx.notify();
+
+        let task = cx.background_spawn(async move { handle.stop() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match view.live_server.finish_stop(seq, port, result) {
+                    FinishStopOutcome::Stopped(_) => {
+                        view.status_notice = Some(format!("Live Server detenido (:{port})."));
+                    }
+                    FinishStopOutcome::Failed(msg) => {
+                        view.status_notice = Some(msg);
+                    }
+                    FinishStopOutcome::IgnoredStale => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_live_server_in_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.live_server.session_url().map(str::to_string) else {
+            self.status_notice = Some("Inicia Go Live antes de abrir el navegador.".into());
+            cx.notify();
+            return;
+        };
+        if let Some(opener) = &self.live_url_opener {
+            opener(&url);
+        } else {
+            cx.open_url(&url);
+        }
+        if let Some(port) = self.live_server.active_port() {
+            self.status_notice = Some(format!("Vista previa abierta en puerto :{port}."));
+        }
+        cx.notify();
+    }
+
+    fn cancel_live_server_on_switch(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.live_server.cancel_for_workspace_switch() {
+            cx.background_spawn(async move {
+                let _ = handle.stop();
+            })
+            .detach();
+        }
+    }
+
+    fn render_live_server_status_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        let running = self.live_server.is_running();
+        let busy = self.live_server.is_busy();
+        let is_err = matches!(self.live_server.status, LiveServerStatus::Error(_));
+        let label = self.live_server.pill_label();
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("status-live-server-pill")
+                    .cursor_pointer()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .bg(if running {
+                        t.accent_primary.to_gpui()
+                    } else {
+                        t.bg_subtle.to_gpui()
+                    })
+                    .text_color(if running {
+                        t.fg_inverse.to_gpui()
+                    } else if is_err {
+                        t.status_danger.to_gpui()
+                    } else if busy {
+                        t.accent_primary.to_gpui()
+                    } else {
+                        t.fg_secondary.to_gpui()
+                    })
+                    .hover(|s| s.text_color(t.fg_primary.to_gpui()))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_live_server(cx);
+                        }),
+                    )
+                    .child(SharedString::from(label)),
+            )
+            .when(running, |row| {
+                row.child(
+                    div()
+                        .id("status-live-open-pill")
+                        .cursor_pointer()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(t.border_subtle.to_gpui())
+                        .text_color(t.fg_primary.to_gpui())
+                        .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_live_server_in_browser(cx);
+                            }),
+                        )
+                        .child("Abrir"),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_formatter_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme.tokens;
         let provider = self.formatter_ui.provider;
@@ -9474,6 +9720,8 @@ impl Render for NexoShellView {
             .on_action(cx.listener(Self::on_resize_bottom_grow))
             .on_action(cx.listener(Self::on_resize_bottom_shrink))
             .on_action(cx.listener(Self::on_reset_splitters))
+            .on_action(cx.listener(Self::on_toggle_live_server))
+            .on_action(cx.listener(Self::on_open_live_server_browser))
             .on_action(cx.listener(Self::on_focus_next_zone))
             .on_action(cx.listener(Self::on_focus_prev_zone))
             .on_action(cx.listener(Self::on_tab_next))
@@ -9584,6 +9832,7 @@ fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-up", ResizeBottomGrow, None),
         KeyBinding::new("ctrl-alt-down", ResizeBottomShrink, None),
         KeyBinding::new("ctrl-alt-0", ResetSplitters, None),
+        KeyBinding::new("ctrl-alt-l", ToggleLiveServer, None),
         KeyBinding::new("f6", FocusNextZone, None),
         KeyBinding::new("shift-f6", FocusPrevZone, None),
         KeyBinding::new("tab", TabNext, None),
@@ -9879,6 +10128,308 @@ pub fn run_shell(options: ShellOptions) {
 mod tests {
     use super::*;
     use crate::editor::EditorModel;
+
+    #[test]
+    fn gpui_live_server_go_live_port_reload_open_browser_conflict_and_switch() {
+        use crate::explorer::{SaveFailure, SaveOutcome, WorkspaceEntry};
+        use crate::live_server_ui::{LivePreviewBackend, LivePreviewHandle};
+        use gpui::Keystroke;
+        use nexo_contracts::ServiceError;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FakeLiveHandle {
+            port: u16,
+            url: String,
+            running: Arc<AtomicBool>,
+            stopped_count: Arc<AtomicUsize>,
+        }
+
+        impl LivePreviewHandle for FakeLiveHandle {
+            fn port(&self) -> u16 {
+                self.port
+            }
+            fn url(&self) -> &str {
+                &self.url
+            }
+            fn running(&self) -> bool {
+                self.running.load(Ordering::Acquire)
+            }
+            fn cancel(&self) {
+                self.running.store(false, Ordering::Release);
+            }
+            fn stop(self: Box<Self>) -> std::io::Result<()> {
+                self.running.store(false, Ordering::Release);
+                self.stopped_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        struct FakeLiveBackend {
+            id: WorkspaceId,
+            port_to_bind: u16,
+            conflict_mode: Arc<AtomicBool>,
+            stopped_count: Arc<AtomicUsize>,
+        }
+
+        impl LivePreviewBackend for FakeLiveBackend {
+            fn start_live_preview(
+                &self,
+                _port: u16,
+            ) -> std::io::Result<(WorkspaceId, Box<dyn LivePreviewHandle>)> {
+                if self.conflict_mode.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "port occupied",
+                    ));
+                }
+                let url = format!("http://127.0.0.1:{}/0123456789abcdef/", self.port_to_bind);
+                Ok((
+                    self.id,
+                    Box::new(FakeLiveHandle {
+                        port: self.port_to_bind,
+                        url,
+                        running: Arc::new(AtomicBool::new(true)),
+                        stopped_count: Arc::clone(&self.stopped_count),
+                    }),
+                ))
+            }
+        }
+
+        impl WorkspaceBackend for FakeLiveBackend {
+            fn workspace_id(&self) -> WorkspaceId {
+                self.id
+            }
+            fn workspace_name(&self) -> &str {
+                "live-ws"
+            }
+            fn entries(&self, _: &Path) -> Result<Vec<WorkspaceEntry>, ServiceError> {
+                Ok(Vec::new())
+            }
+            fn read(&self, _: &Path) -> Result<OpenedWorkspaceFile, ServiceError> {
+                Err(ServiceError::NotFound)
+            }
+            fn save(&self, _: &Path, _: &str, _: String) -> Result<SaveOutcome, SaveFailure> {
+                Err(SaveFailure {
+                    cause: ServiceError::NotFound,
+                    recovery: None,
+                })
+            }
+            fn live_preview_backend(&self) -> Option<&dyn LivePreviewBackend> {
+                Some(self)
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct A034Summary {
+            started_with_port_and_auto: bool,
+            opened_explicit_url: bool,
+            stopped_explicitly: bool,
+            conflict_handled: bool,
+            stopped_on_workspace_switch: bool,
+        }
+
+        let summary_slot: Arc<Mutex<Option<A034Summary>>> = Arc::new(Mutex::new(None));
+        let summary_capture = Arc::clone(&summary_slot);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let conflict_mode = Arc::new(AtomicBool::new(false));
+                let stopped_count = Arc::new(AtomicUsize::new(0));
+                let backend = Arc::new(FakeLiveBackend {
+                    id: WorkspaceId(101),
+                    port_to_bind: 5512,
+                    conflict_mode: Arc::clone(&conflict_mode),
+                    stopped_count: Arc::clone(&stopped_count),
+                });
+                let next_backend = Arc::new(FakeLiveBackend {
+                    id: WorkspaceId(202),
+                    port_to_bind: 5513,
+                    conflict_mode: Arc::new(AtomicBool::new(false)),
+                    stopped_count: Arc::new(AtomicUsize::new(0)),
+                });
+
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.initial_backend = Some(backend);
+                cfg.on_persist_state = Some(Arc::new(|_| Ok(())));
+
+                let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        |window, cx| {
+                            let e = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(e.clone());
+                            e
+                        },
+                    )
+                    .expect("open offscreen A-034 window");
+                let view = view_slot.lock().unwrap().take().unwrap();
+                let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let opened_capture = Arc::clone(&opened_urls);
+                let _ = window.update(cx, |shell, _, _| {
+                    shell.set_live_url_opener(Some(Arc::new(move |u| {
+                        opened_capture.lock().unwrap().push(u.to_string());
+                    })));
+                });
+
+                let any_window: gpui::AnyWindowHandle = window.into();
+                cx.spawn(async move |cx| {
+                    let _ = cx.update_window(any_window, |_, w, cx| {
+                        w.focus(&view.read(cx).handles.root);
+                        let _ = w.draw(cx);
+                        let _ = w.dispatch_keystroke(Keystroke::parse("ctrl-alt-l").unwrap(), cx);
+                    });
+                    for _ in 0..40 {
+                        if cx
+                            .update(|cx| view.read(cx).live_server.is_running())
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    let started_with_port_and_auto = cx
+                        .update(|cx| {
+                            let s = &view.read(cx).live_server;
+                            s.is_running()
+                                && s.active_port() == Some(5512)
+                                && s.pill_label() == "Live :5512 · Auto"
+                        })
+                        .unwrap_or(false);
+
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.open_live_server_in_browser(cx);
+                    });
+                    let opened_explicit_url = opened_urls
+                        .lock()
+                        .unwrap()
+                        .first()
+                        .is_some_and(|u| u.starts_with("http://127.0.0.1:5512/"));
+
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.stop_live_server(cx);
+                    });
+                    for _ in 0..40 {
+                        if cx
+                            .update(|cx| {
+                                matches!(
+                                    view.read(cx).live_server.status,
+                                    LiveServerStatus::Stopped
+                                )
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    let stopped_explicitly = cx
+                        .update(|cx| view.read(cx).live_server.pill_label() == "Go Live")
+                        .unwrap_or(false)
+                        && stopped_count.load(Ordering::Acquire) == 1;
+
+                    conflict_mode.store(true, Ordering::Release);
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.live_server.desired_port = 5512;
+                        shell.start_live_server(cx);
+                    });
+                    for _ in 0..40 {
+                        if cx
+                            .update(|cx| {
+                                matches!(
+                                    view.read(cx).live_server.status,
+                                    LiveServerStatus::Error(_)
+                                )
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    let conflict_handled = cx
+                        .update(|cx| view.read(cx).live_server.pill_label() == "Go Live (Error)")
+                        .unwrap_or(false);
+
+                    conflict_mode.store(false, Ordering::Release);
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.live_server.desired_port = 0;
+                        shell.start_live_server(cx);
+                    });
+                    for _ in 0..40 {
+                        if cx
+                            .update(|cx| view.read(cx).live_server.is_running())
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.apply_loaded_workspace(
+                            LoadedWorkspaceLaunch {
+                                backend: next_backend,
+                                canonical_root: PathBuf::from("next-ws"),
+                                restored: RestoredWorkspaceState::default(),
+                                on_persist_state: None,
+                            },
+                            cx,
+                        );
+                    });
+                    for _ in 0..40 {
+                        if stopped_count.load(Ordering::Acquire) >= 2 {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    let stopped_on_workspace_switch = cx
+                        .update(|cx| !view.read(cx).live_server.is_running())
+                        .unwrap_or(false)
+                        && stopped_count.load(Ordering::Acquire) >= 2;
+
+                    *summary_capture.lock().unwrap() = Some(A034Summary {
+                        started_with_port_and_auto,
+                        opened_explicit_url,
+                        stopped_explicitly,
+                        conflict_handled,
+                        stopped_on_workspace_switch,
+                    });
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        assert_eq!(
+            summary_slot.lock().unwrap().as_ref(),
+            Some(&A034Summary {
+                started_with_port_and_auto: true,
+                opened_explicit_url: true,
+                stopped_explicitly: true,
+                conflict_handled: true,
+                stopped_on_workspace_switch: true,
+            })
+        );
+    }
 
     #[test]
     fn persisted_state_filters_recovery_tabs_and_remaps_active_index() {
@@ -11856,6 +12407,7 @@ mod tests {
         struct DropWatch(Arc<std::sync::atomic::AtomicUsize>);
         impl Drop for DropWatch {
             fn drop(&mut self) {
+                // Watch dropped.
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }

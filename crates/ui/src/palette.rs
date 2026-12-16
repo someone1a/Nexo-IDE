@@ -37,6 +37,9 @@ pub enum IdeCommandId {
     FormatDocument,
     CycleFormatProvider,
     ToggleFormatOnSave,
+    LiveServerToggle,
+    LiveServerStop,
+    LiveServerOpenBrowser,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,6 +181,24 @@ pub const IDE_COMMANDS: &[IdeCommandSpec] = &[
         id: IdeCommandId::ToggleFormatOnSave,
         category: "Formato",
         label: "Alternar Format on Save",
+        shortcut: "",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::LiveServerToggle,
+        category: "Live Server",
+        label: "Live Server: Go Live / Detener servidor",
+        shortcut: "Ctrl+Alt+L",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::LiveServerOpenBrowser,
+        category: "Live Server",
+        label: "Live Server: Abrir vista previa en navegador",
+        shortcut: "",
+    },
+    IdeCommandSpec {
+        id: IdeCommandId::LiveServerStop,
+        category: "Live Server",
+        label: "Live Server: Detener",
         shortcut: "",
     },
 ];

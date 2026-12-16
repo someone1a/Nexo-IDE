@@ -123,6 +123,11 @@ pub trait WorkspaceBackend: Send + Sync {
     ) -> Option<Vec<PathSuggestion>> {
         None
     }
+
+    /// Optional C-034 / C-034-S02 local static Live Server preview backend.
+    fn live_preview_backend(&self) -> Option<&dyn crate::live_server_ui::LivePreviewBackend> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
