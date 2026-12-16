@@ -3,6 +3,7 @@
 #[cfg(windows)]
 mod explorer;
 
+pub mod git_status;
 pub mod search;
 
 #[cfg(windows)]
