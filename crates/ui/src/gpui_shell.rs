@@ -1751,8 +1751,13 @@ impl NexoShellView {
                     .clone()
                     .or_else(|| Some(PathBuf::from(&tab.title)))
             });
+            let doc_gen = self.tabs.tab(id).map_or(1, |tab| tab.model_generation);
+            let path_backend = self.backend.clone();
+            let ws_epoch = self.workspace_epoch;
+            let doc_id = nexo_contracts::DocumentId(id.0);
             editor.update(cx, |ed, cx| {
                 ed.set_document_path(doc_path.as_deref());
+                ed.set_path_context(path_backend, ws_epoch, doc_id, doc_gen);
                 ed.set_syntax_target(active_target, cx);
             });
         }
@@ -2019,6 +2024,10 @@ impl NexoShellView {
                     .clone()
                     .or_else(|| Some(PathBuf::from(&tab.title)))
             });
+            let doc_gen = self.tabs.tab(tab_id).map_or(1, |tab| tab.model_generation);
+            let path_backend = self.backend.clone();
+            let ws_epoch = self.workspace_epoch;
+            let doc_id = nexo_contracts::DocumentId(tab_id.0);
             let editor = cx.new(|_| {
                 let mut view = if read_only_recovery {
                     EditorView::new_read_only(&text, theme, focus_handle)
@@ -2026,6 +2035,7 @@ impl NexoShellView {
                     EditorView::new(&text, theme, focus_handle)
                 };
                 view.set_document_path(doc_path.as_deref());
+                view.set_path_context(path_backend, ws_epoch, doc_id, doc_gen);
                 view
             });
             cx.observe(&editor, move |this, ed, cx| {
@@ -3328,6 +3338,12 @@ impl NexoShellView {
         {
             self.formatter_ui.approval_modal = None;
             closed = true;
+        }
+        if !closed
+            && let Some(editor) = self.active_editor().cloned()
+            && editor.update(cx, |ed, cx| ed.dismiss_path_completion_if_open(cx))
+        {
+            return;
         }
         if !closed && self.local_search.open {
             self.local_search.open = false;
@@ -12109,6 +12125,389 @@ mod tests {
                 settings_theme_ok: true,
                 escape_returned_editor: true,
                 switched_watch_canceled: true,
+            })
+        );
+    }
+
+    #[test]
+    fn gpui_path_completion_auto_trigger_drilldown_emmet_ime_formatter() {
+        use crate::explorer::{SaveFailure, SaveOutcome, WorkspaceEntry};
+        use gpui::{EntityInputHandler, Keystroke};
+        use nexo_contracts::explorer::{PathContext, PathSuggestion};
+        use nexo_contracts::{Edit, ServiceError, TextRange};
+
+        struct PathCompleteBackend {
+            id: WorkspaceId,
+            inner: InMemoryWorkspaceBackend,
+        }
+        impl WorkspaceBackend for PathCompleteBackend {
+            fn workspace_id(&self) -> WorkspaceId {
+                self.id
+            }
+            fn workspace_name(&self) -> &str {
+                self.inner.workspace_name()
+            }
+            fn entries(&self, relative: &Path) -> Result<Vec<WorkspaceEntry>, ServiceError> {
+                self.inner.entries(relative)
+            }
+            fn read(&self, relative: &Path) -> Result<OpenedWorkspaceFile, ServiceError> {
+                self.inner.read(relative)
+            }
+            fn save(
+                &self,
+                relative: &Path,
+                expected_baseline: &str,
+                text: String,
+            ) -> Result<SaveOutcome, SaveFailure> {
+                self.inner.save(relative, expected_baseline, text)
+            }
+            fn complete_path(
+                &self,
+                _document: &Path,
+                prefix: &str,
+                context: PathContext,
+            ) -> Option<Vec<PathSuggestion>> {
+                let candidates: Vec<(&str, bool)> = match context {
+                    PathContext::TypeScriptImport => vec![
+                        ("./views/", true),
+                        ("./services/", true),
+                        ("./app.config", false),
+                        ("../shared/", true),
+                        ("../shared/utils", false),
+                    ],
+                    PathContext::HtmlResource => {
+                        vec![("./views/download.html", false), ("../assets/", true)]
+                    }
+                    PathContext::CssResource => vec![("../styles/theme.css", false)],
+                    PathContext::JavaScriptImport => vec![("./index", false)],
+                };
+                if prefix == "./views/" {
+                    return Some(vec![
+                        PathSuggestion {
+                            insert: "./views/download".to_string(),
+                            is_directory: false,
+                        },
+                        PathSuggestion {
+                            insert: "./views/about".to_string(),
+                            is_directory: false,
+                        },
+                    ]);
+                }
+                if prefix == "../" {
+                    return Some(vec![
+                        PathSuggestion {
+                            insert: "../shared/".to_string(),
+                            is_directory: true,
+                        },
+                        PathSuggestion {
+                            insert: "../shared/utils".to_string(),
+                            is_directory: false,
+                        },
+                    ]);
+                }
+                let matched: Vec<PathSuggestion> = candidates
+                    .into_iter()
+                    .filter(|(p, _)| p.starts_with(prefix))
+                    .map(|(p, is_dir)| PathSuggestion {
+                        insert: p.to_string(),
+                        is_directory: is_dir,
+                    })
+                    .collect();
+                Some(matched)
+            }
+        }
+
+        let inner = InMemoryWorkspaceBackend::empty("ws-a28");
+        inner.insert_file("src/app/app.component.ts", "import { x } from '';\n");
+        inner.insert_file("src/app/app.component.html", "ul>li*2");
+        let backend = Arc::new(PathCompleteBackend {
+            id: WorkspaceId(2801),
+            inner,
+        });
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct A028Summary {
+            dot_slash_opened: bool,
+            filtered_to_views: bool,
+            drilldown_inserted_file: bool,
+            undo_reverted: bool,
+            dotdot_slash_opened: bool,
+            emmet_still_works: bool,
+            ime_dismissed_popup: bool,
+            stale_formatter_rev_rejected: bool,
+        }
+        let summary_slot: Arc<Mutex<Option<A028Summary>>> = Arc::new(Mutex::new(None));
+        let summary_capture = Arc::clone(&summary_slot);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.initial_backend = Some(backend.clone());
+
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(view.clone());
+                            view
+                        },
+                    )
+                    .expect("open offscreen window");
+                let view = view_slot.lock().unwrap().take().expect("view");
+                let any_window: gpui::AnyWindowHandle = window.into();
+
+                cx.spawn(async move |cx| {
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.open_workspace_file(
+                            PathBuf::from("src/app/app.component.ts"),
+                            false,
+                            true,
+                            cx,
+                        );
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| view.read(cx).active_editor().is_some())
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+
+                    // 1) Type `./` inside quotes -> auto-triggers Path IntelliSense off UI thread.
+                    let ts_ed = cx
+                        .update(|cx| view.read(cx).active_editor().unwrap().clone())
+                        .unwrap();
+                    let _ = window.update(cx, |_, window, cx| {
+                        ts_ed.update(cx, |ed, cx| {
+                            let pos = "import { x } from '".len();
+                            ed.model.set_cursor_byte(pos, false);
+                            ed.replace_text_in_range(None, "./", window, cx);
+                        });
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| ts_ed.read(cx).path_completion.open)
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let dot_slash_opened = cx
+                        .update(|cx| {
+                            let pc = &ts_ed.read(cx).path_completion;
+                            pc.open && pc.suggestions.len() >= 3
+                        })
+                        .unwrap_or(false);
+
+                    // 2) Filter with `vi` -> narrows cleanly to `./views/`.
+                    let _ = window.update(cx, |_, window, cx| {
+                        ts_ed.update(cx, |ed, cx| {
+                            ed.replace_text_in_range(None, "vi", window, cx);
+                        });
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| ts_ed.read(cx).path_completion.prefix == "./vi")
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let filtered_to_views = cx
+                        .update(|cx| {
+                            let pc = &ts_ed.read(cx).path_completion;
+                            pc.open
+                                && pc.suggestions.len() == 1
+                                && pc.suggestions[0].insert == "./views/"
+                        })
+                        .unwrap_or(false);
+
+                    // 3) Accept folder `./views/` -> continues query into `./views/` -> Down + Enter inserts `./views/about`.
+                    let _ = cx.update_window(any_window, |_, w, cx| {
+                        w.focus(&ts_ed.read(cx).focus_handle);
+                        let _ = w.draw(cx);
+                        let _ = w.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| {
+                                let pc = &ts_ed.read(cx).path_completion;
+                                pc.open && pc.prefix == "./views/"
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let _ = cx.update_window(any_window, |_, w, cx| {
+                        let _ = w.draw(cx);
+                        let _ = w.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx);
+                        let _ = w.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+                    });
+                    let drilldown_inserted_file = cx
+                        .update(|cx| {
+                            ts_ed.read(cx).model.text() == "import { x } from './views/about';\n"
+                        })
+                        .unwrap_or(false);
+
+                    let _ = cx.update_window(any_window, |_, w, cx| {
+                        let _ = w.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx);
+                    });
+                    let undo_reverted = cx
+                        .update(|cx| {
+                            ts_ed.read(cx).model.text() == "import { x } from './views/';\n"
+                        })
+                        .unwrap_or(false);
+
+                    // 4) Test `../` activation & Formatter revision invalidation & IME dismissal.
+                    let _ = window.update(cx, |_, window, cx| {
+                        ts_ed.update(cx, |ed, cx| {
+                            ed.model = EditorModel::from_text("import { y } from '';\n");
+                            ed.model.set_cursor_byte("import { y } from '".len(), false);
+                            ed.replace_text_in_range(None, "../", window, cx);
+                        });
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| ts_ed.read(cx).path_completion.prefix == "../")
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let dotdot_slash_opened = cx
+                        .update(|cx| ts_ed.read(cx).path_completion.open)
+                        .unwrap_or(false);
+
+                    // Formatter edit advances revision -> stale path popup is rejected cleanly.
+                    let stale_formatter_rev_rejected = cx
+                        .update(|cx| {
+                            ts_ed.update(cx, |ed, _| {
+                                let stale_id = ed.path_identity();
+                                let cur_rev = ed.model.revision();
+                                let _ = ed.model.apply_format_edit(
+                                    cur_rev,
+                                    Edit {
+                                        range: TextRange(0..0),
+                                        replacement: "// fmt\n".to_string(),
+                                    },
+                                );
+                                let now_id = ed.path_identity();
+                                ed.path_completion
+                                    .apply_selected_to_model(&mut ed.model, now_id)
+                                    .is_err()
+                                    && stale_id.revision != now_id.revision
+                            })
+                        })
+                        .unwrap_or(false);
+
+                    // IME composition suppresses popup cleanly.
+                    let _ = window.update(cx, |_, window, cx| {
+                        ts_ed.update(cx, |ed, cx| {
+                            ed.model = EditorModel::from_text("import { y } from '';\n");
+                            ed.model.set_cursor_byte("import { y } from '".len(), false);
+                            ed.replace_and_mark_text_in_range(None, "./", None, window, cx);
+                        });
+                    });
+                    let ime_dismissed_popup = cx
+                        .update(|cx| {
+                            let ed = ts_ed.read(cx);
+                            !ed.path_completion.open && ed.model.has_active_ime()
+                        })
+                        .unwrap_or(false);
+
+                    // 5) Emmet Tab continues working when path completion is not open.
+                    let _ = window.update(cx, |shell, _, cx| {
+                        shell.open_workspace_file(
+                            PathBuf::from("src/app/app.component.html"),
+                            false,
+                            true,
+                            cx,
+                        );
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        if cx
+                            .update(|cx| view.read(cx).tabs.tabs.len() == 2)
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    let html_ed = cx
+                        .update(|cx| view.read(cx).active_editor().unwrap().clone())
+                        .unwrap();
+                    let _ = cx.update_window(any_window, |_, w, cx| {
+                        html_ed.update(cx, |ed, _| {
+                            ed.model.set_cursor_byte("ul>li*2".len(), false);
+                        });
+                        w.focus(&html_ed.read(cx).focus_handle);
+                        let _ = w.draw(cx);
+                        let _ = w.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+                    });
+                    let emmet_still_works = cx
+                        .update(|cx| {
+                            html_ed.read(cx).model.text()
+                                == "<ul>\n    <li></li>\n    <li></li>\n</ul>"
+                        })
+                        .unwrap_or(false);
+
+                    *summary_capture.lock().unwrap() = Some(A028Summary {
+                        dot_slash_opened,
+                        filtered_to_views,
+                        drilldown_inserted_file,
+                        undo_reverted,
+                        dotdot_slash_opened,
+                        emmet_still_works,
+                        ime_dismissed_popup,
+                        stale_formatter_rev_rejected,
+                    });
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        assert_eq!(
+            summary_slot.lock().unwrap().as_ref(),
+            Some(&A028Summary {
+                dot_slash_opened: true,
+                filtered_to_views: true,
+                drilldown_inserted_file: true,
+                undo_reverted: true,
+                dotdot_slash_opened: true,
+                emmet_still_works: true,
+                ime_dismissed_popup: true,
+                stale_formatter_rev_rejected: true,
             })
         );
     }

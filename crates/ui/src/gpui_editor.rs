@@ -1,7 +1,8 @@
 //! Virtualized native GPUI multi-line editor view (`A-011`).
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -11,7 +12,14 @@ use gpui::{
     prelude::*, px, size,
 };
 
+use nexo_contracts::DocumentId;
+
 use crate::editor::EditorModel;
+use crate::explorer::WorkspaceBackend;
+use crate::path_completion_ui::{
+    ApplyPathOutcome, PathCompletionState, PathQueryIdentity, extract_relative_path_prefix,
+    render_path_completion_popup,
+};
 use crate::syntax::{SyntaxDispatch, SyntaxSession, SyntaxTarget, resolve_line_color_runs};
 use crate::theme::Theme;
 use crate::web_editing::WebEditLanguage;
@@ -50,6 +58,7 @@ actions!(
         Undo,
         Redo,
         ToggleComment,
+        DismissPathCompletion,
     ]
 );
 
@@ -88,6 +97,7 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-z", Redo, ctx),
         KeyBinding::new("ctrl-y", Redo, ctx),
         KeyBinding::new("ctrl-/", ToggleComment, ctx),
+        KeyBinding::new("escape", DismissPathCompletion, ctx),
     ]);
 }
 
@@ -115,6 +125,12 @@ pub struct EditorView {
     syntax: SyntaxSession,
     syntax_wait_epoch: u64,
     web_lang: WebEditLanguage,
+    document_path: Option<PathBuf>,
+    path_backend: Option<Arc<dyn WorkspaceBackend>>,
+    workspace_epoch: u64,
+    document_id: DocumentId,
+    doc_generation: u64,
+    pub path_completion: PathCompletionState,
 }
 
 impl EditorView {
@@ -128,6 +144,12 @@ impl EditorView {
             syntax: SyntaxSession::default(),
             syntax_wait_epoch: 0,
             web_lang: WebEditLanguage::Plain,
+            document_path: None,
+            path_backend: None,
+            workspace_epoch: 0,
+            document_id: DocumentId(0),
+            doc_generation: 0,
+            path_completion: PathCompletionState::default(),
         }
     }
 
@@ -141,11 +163,52 @@ impl EditorView {
             syntax: SyntaxSession::default(),
             syntax_wait_epoch: 0,
             web_lang: WebEditLanguage::Plain,
+            document_path: None,
+            path_backend: None,
+            workspace_epoch: 0,
+            document_id: DocumentId(0),
+            doc_generation: 0,
+            path_completion: PathCompletionState::default(),
         }
     }
 
     pub fn set_document_path(&mut self, path: Option<&Path>) {
+        self.document_path = path.map(|p| p.to_path_buf());
         self.web_lang = WebEditLanguage::from_path(path);
+    }
+
+    pub fn set_path_context(
+        &mut self,
+        backend: Option<Arc<dyn WorkspaceBackend>>,
+        workspace_epoch: u64,
+        document_id: DocumentId,
+        doc_generation: u64,
+    ) {
+        if self.workspace_epoch != workspace_epoch || self.document_id != document_id {
+            self.path_completion.cancel_for_workspace_switch();
+        }
+        self.path_backend = backend;
+        self.workspace_epoch = workspace_epoch;
+        self.document_id = document_id;
+        self.doc_generation = doc_generation;
+    }
+
+    pub fn path_identity(&self) -> PathQueryIdentity {
+        PathQueryIdentity {
+            workspace_epoch: self.workspace_epoch,
+            document: self.document_id,
+            generation: self.doc_generation,
+            revision: self.model.revision(),
+        }
+    }
+
+    pub fn dismiss_path_completion_if_open(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.path_completion.open && self.path_completion.pending.is_none() {
+            return false;
+        }
+        self.path_completion.dismiss();
+        cx.notify();
+        true
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -226,6 +289,7 @@ impl EditorView {
     }
 
     fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
+        self.path_completion.dismiss();
         let rows = self.viewport_lines();
         self.model.ensure_cursor_visible(rows);
         cx.notify();
@@ -234,7 +298,95 @@ impl EditorView {
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         let rows = self.viewport_lines();
         self.model.ensure_cursor_visible(rows);
+        self.maybe_query_path_completion(cx);
         cx.notify();
+    }
+
+    pub fn maybe_query_path_completion(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_read_only() || self.model.has_active_ime() {
+            self.path_completion.dismiss();
+            return;
+        }
+        let (Some(backend), Some(doc_path)) =
+            (self.path_backend.clone(), self.document_path.clone())
+        else {
+            self.path_completion.dismiss();
+            return;
+        };
+        let text = self.model.text();
+        let cursor = self.model.cursor_byte().min(text.len());
+        if !text.is_char_boundary(cursor) {
+            self.path_completion.dismiss();
+            return;
+        }
+        let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+        let line_before = &text[line_start..cursor];
+        let Some(rel) = extract_relative_path_prefix(line_before, self.web_lang) else {
+            self.path_completion.dismiss();
+            return;
+        };
+
+        let doc_range = (line_start + rel.rel_range_in_line.start)..cursor;
+        let identity = self.path_identity();
+        let prefix = rel.prefix.clone();
+        let context = rel.context;
+        let serial = self
+            .path_completion
+            .begin_query(identity, doc_range, prefix.clone(), context);
+        let task =
+            cx.background_spawn(async move { backend.complete_path(&doc_path, &prefix, context) });
+        cx.spawn(async move |this, cx| {
+            let candidates = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let live_id = view.path_identity();
+                let ime = view.model.has_active_ime();
+                match candidates {
+                    Some(items) => {
+                        view.path_completion
+                            .accept_response(serial, live_id, ime, items);
+                    }
+                    None => {
+                        if view
+                            .path_completion
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.serial == serial)
+                        {
+                            view.path_completion.dismiss();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn accept_selected_path_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let identity = self.path_identity();
+        match self
+            .path_completion
+            .apply_selected_to_model(&mut self.model, identity)
+        {
+            Ok(ApplyPathOutcome::Ignored) => false,
+            Ok(ApplyPathOutcome::CompletedFile) => {
+                let rows = self.viewport_lines();
+                self.model.ensure_cursor_visible(rows);
+                cx.notify();
+                true
+            }
+            Ok(ApplyPathOutcome::ContinueDirectory) => {
+                let rows = self.viewport_lines();
+                self.model.ensure_cursor_visible(rows);
+                self.maybe_query_path_completion(cx);
+                cx.notify();
+                true
+            }
+            Err(_) => {
+                cx.notify();
+                true
+            }
+        }
     }
 
     /// Selects a verified UTF-8 byte range (checking `expected_revision` if given) and scrolls
@@ -284,6 +436,12 @@ impl EditorView {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_completion.open
+            && !self.model.has_active_ime()
+            && self.accept_selected_path_completion(cx)
+        {
+            return;
+        }
         if !self.model.is_read_only() && self.model.insert_newline_smart(self.web_lang).is_ok() {
             self.after_edit(cx);
         }
@@ -296,8 +454,25 @@ impl EditorView {
     }
 
     fn insert_tab(&mut self, _: &InsertTab, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.has_active_ime()
+            && self.path_completion.open
+            && self.accept_selected_path_completion(cx)
+        {
+            return;
+        }
         if !self.model.is_read_only() && self.model.insert_tab_smart(self.web_lang).is_ok() {
             self.after_edit(cx);
+        }
+    }
+
+    fn dismiss_path_completion(
+        &mut self,
+        _: &DismissPathCompletion,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dismiss_path_completion_if_open(cx) {
+            cx.propagate();
         }
     }
 
@@ -312,11 +487,21 @@ impl EditorView {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_completion.open {
+            self.path_completion.move_selection(-1);
+            cx.notify();
+            return;
+        }
         self.model.move_up(false);
         self.after_cursor_move(cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_completion.open {
+            self.path_completion.move_selection(1);
+            cx.notify();
+            return;
+        }
         self.model.move_down(false);
         self.after_cursor_move(cx);
     }
@@ -973,17 +1158,23 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::dismiss_path_completion))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .relative()
             .size_full()
             .overflow_hidden()
             .bg(self.theme.tokens.bg_canvas.to_gpui())
             .child(EditorCanvas {
                 editor: cx.entity(),
             })
+            .children(
+                render_path_completion_popup(&self.path_completion, &self.theme)
+                    .map(|popup| div().absolute().left(px(56.)).bottom(px(28.)).child(popup)),
+            )
     }
 }
 
