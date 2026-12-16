@@ -43,6 +43,9 @@ use crate::gpui_editor::{EditorView, bind_editor_keys};
 use crate::palette::{
     IdeCommandId, PaletteEntry, PaletteMode, PaletteState, WorkspaceSwitchPrompt,
 };
+use crate::recent_ui::{
+    RecentWorkspaceItem, RecentWorkspacesState, fetch_recent_workspaces, forget_recent_workspace,
+};
 use crate::search::{
     EVENT_CHANNEL_CAP, GlobalSearchRequest, LocalSearchState, OpenDocumentSnapshot,
     OpenTabSearchInfo, ReplacePreview, SearchMatchEntry, SearchState, SearchWorkerEvent,
@@ -1037,6 +1040,8 @@ pub struct NexoShellView {
     fmt_input_c: Entity<NexoTextInput>,
     fmt_input_ver: Entity<NexoTextInput>,
     recent_workspaces: Option<Arc<dyn RecentWorkspaceService>>,
+    recent_state: RecentWorkspacesState,
+    recent_list_focus: FocusHandle,
     on_workspace_accepted: Option<WorkspaceAcceptedCallback>,
     empty_workspace_notice: Option<String>,
     welcome_open_error: Option<String>,
@@ -1272,6 +1277,8 @@ impl NexoShellView {
             fmt_input_c,
             fmt_input_ver,
             recent_workspaces: config.recent_workspaces,
+            recent_state: RecentWorkspacesState::default(),
+            recent_list_focus: cx.focus_handle(),
             on_workspace_accepted: config.on_workspace_accepted,
             empty_workspace_notice: empty_notice.clone(),
             welcome_open_error: None,
@@ -1312,6 +1319,9 @@ impl NexoShellView {
             view.state.focus_zone = FocusZone::EditorArea;
         }
 
+        if view.recent_workspaces.is_some() {
+            view.refresh_recent_workspaces(cx);
+        }
         view.focus_active_zone(window, cx);
         let root_entity = cx.entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -2470,6 +2480,192 @@ impl NexoShellView {
         cx.notify();
     }
 
+    fn refresh_recent_workspaces(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.recent_workspaces.clone() else {
+            return;
+        };
+        let seq = self.recent_state.begin_request();
+        let task = cx.background_spawn(async move {
+            fetch_recent_workspaces(service.as_ref()).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.recent_state.accept_result(seq, res) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn forget_recent_entry(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(service) = self.recent_workspaces.clone() else {
+            return;
+        };
+        let seq = self.recent_state.begin_request();
+        let task = cx.background_spawn(async move {
+            forget_recent_workspace(service.as_ref(), &path).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.recent_state.accept_result(seq, res) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_recent_workspace(&mut self, item: &RecentWorkspaceItem, cx: &mut Context<Self>) {
+        if !item.available {
+            let msg = format!(
+                "La carpeta reciente '{}' ya no está disponible en disco. Puedes quitarla de la lista.",
+                item.display_path
+            );
+            self.welcome_open_error = Some(msg.clone());
+            self.status_notice = Some(msg);
+            cx.notify();
+            return;
+        }
+        self.welcome_open_error = None;
+        self.request_switch_workspace(item.path.clone(), cx);
+    }
+
+    fn render_recent_workspaces_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme.tokens;
+        if self.recent_workspaces.is_none() {
+            return div()
+                .text_size(px(11.))
+                .text_color(t.fg_muted.to_gpui())
+                .child("Ejecuta el binario de escritorio para consultar el historial reciente.")
+                .into_any_element();
+        }
+        if let Some(err) = &self.recent_state.error {
+            return div()
+                .text_size(px(11.))
+                .text_color(t.status_danger.to_gpui())
+                .child(format!("Error al leer recientes: {err}"))
+                .into_any_element();
+        }
+        if self.recent_state.loading && self.recent_state.items.is_empty() {
+            return div()
+                .text_size(px(11.))
+                .text_color(t.fg_muted.to_gpui())
+                .child("Cargando proyectos recientes…")
+                .into_any_element();
+        }
+        if self.recent_state.items.is_empty() {
+            return div()
+                .text_size(px(11.))
+                .text_color(t.fg_muted.to_gpui())
+                .child("Todavía no has abierto carpetas recientes.")
+                .into_any_element();
+        }
+
+        let mut list = div()
+            .id("welcome-recent-scroll")
+            .max_h(px(180.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+
+        for (idx, item) in self.recent_state.items.iter().enumerate() {
+            let selected = self.recent_state.selected_idx == idx;
+            let item_open = item.clone();
+            let path_forget = item.path.clone();
+            list = list.child(
+                div()
+                    .id(("recent-ws-item", idx))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(4.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .bg(if selected {
+                        t.bg_selection.to_gpui()
+                    } else {
+                        t.bg_subtle.to_gpui()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        t.accent_primary.to_gpui()
+                    } else {
+                        t.border_subtle.to_gpui()
+                    })
+                    .hover(|s| s.bg(t.bg_hover.to_gpui()))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                            this.recent_state.selected_idx = idx;
+                            this.open_recent_workspace(&item_open, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(if item.available {
+                                                t.fg_primary.to_gpui()
+                                            } else {
+                                                t.status_warning.to_gpui()
+                                            })
+                                            .child(item.name.clone()),
+                                    )
+                                    .when(!item.available, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(3.))
+                                                .bg(t.bg_canvas.to_gpui())
+                                                .text_size(px(10.))
+                                                .text_color(t.status_warning.to_gpui())
+                                                .child("No disponible"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .text_color(t.fg_muted.to_gpui())
+                                    .child(item.display_path.clone()),
+                            ),
+                    )
+                    .child(self.render_small_button(
+                        ("recent-ws-forget", idx),
+                        "Quitar",
+                        false,
+                        false,
+                        cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.forget_recent_entry(path_forget.clone(), cx);
+                        }),
+                    )),
+            );
+        }
+
+        list.into_any_element()
+    }
+
     fn inspect_editor_map(
         editors: &HashMap<TabId, Entity<EditorView>>,
         tab_id: TabId,
@@ -2693,6 +2889,9 @@ impl NexoShellView {
         self.apply_restored_state(&loaded.restored, true, cx);
         if let Some(on_accepted) = &self.on_workspace_accepted {
             on_accepted(loaded.canonical_root);
+        }
+        if self.recent_workspaces.is_some() {
+            self.refresh_recent_workspaces(cx);
         }
         if let Some(rel) = self.pending_welcome_file.take() {
             self.open_workspace_file(rel, false, true, cx);
@@ -5781,24 +5980,62 @@ impl NexoShellView {
             )
             .child(
                 div()
+                    .id("welcome-recent-box")
+                    .track_focus(&self.recent_list_focus)
                     .pt(px(6.))
                     .border_t_1()
                     .border_color(t.border_subtle.to_gpui())
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "up" => {
+                                this.recent_state.move_selection(-1);
+                                cx.notify();
+                            }
+                            "down" => {
+                                this.recent_state.move_selection(1);
+                                cx.notify();
+                            }
+                            "enter" => {
+                                if let Some(item) = this.recent_state.selected_item().cloned() {
+                                    this.open_recent_workspace(&item, cx);
+                                }
+                            }
+                            "delete" | "backspace" => {
+                                if let Some(item) = this.recent_state.selected_item().cloned() {
+                                    this.forget_recent_entry(item.path, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(t.fg_primary.to_gpui())
-                            .child("Proyectos recientes"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.fg_primary.to_gpui())
+                                    .child("Proyectos recientes"),
+                            )
+                            .when(self.recent_workspaces.is_some(), |row| {
+                                row.child(self.render_small_button(
+                                    "welcome-recent-refresh",
+                                    "Actualizar",
+                                    false,
+                                    false,
+                                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                        this.refresh_recent_workspaces(cx);
+                                    }),
+                                ))
+                            }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.fg_muted.to_gpui())
-                            .child("Sin proyectos recientes cargados (se habilitará tras integrar C-025 / A-025)."),
-                    ),
+                    .child(self.render_recent_workspaces_body(cx)),
             );
 
         let mut theme_row = div().flex().flex_row().flex_wrap().gap(px(6.));
@@ -11253,6 +11490,172 @@ mod tests {
                 undo_ok: true,
                 saved_original: true,
                 approve_calls: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn gpui_recent_workspaces_welcome_open_missing_and_forget() {
+        let valid_dir = std::env::temp_dir().join("nexo-gpui-recent-valid");
+        let missing_dir = std::env::temp_dir().join("nexo-gpui-recent-missing-999");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&missing_dir);
+
+        struct MockRecent {
+            paths: Mutex<Vec<PathBuf>>,
+        }
+        impl RecentWorkspaceService for MockRecent {
+            fn list(&self) -> std::io::Result<Vec<PathBuf>> {
+                Ok(self.paths.lock().unwrap().clone())
+            }
+            fn forget(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+                let mut g = self.paths.lock().unwrap();
+                g.retain(|p| p != path);
+                Ok(g.clone())
+            }
+        }
+
+        let recent_svc = Arc::new(MockRecent {
+            paths: Mutex::new(vec![missing_dir.clone(), valid_dir.clone()]),
+        });
+        let loaded_backend = Arc::new(InMemoryWorkspaceBackend::empty("reopened-ws"));
+        let opened_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_capture = Arc::clone(&opened_paths);
+        let valid_dir_cb = valid_dir.clone();
+        #[derive(Debug, PartialEq, Eq)]
+        struct RecentGpuiSummary {
+            remaining: usize,
+            has_backend: bool,
+            workspace_name: String,
+            open_calls: usize,
+        }
+        let result_slot: Arc<Mutex<Option<RecentGpuiSummary>>> = Arc::new(Mutex::new(None));
+        let result_capture = Arc::clone(&result_slot);
+
+        Application::new()
+            .with_assets(NexoAssets)
+            .run(move |cx: &mut App| {
+                bind_shell_keys(cx);
+                let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+                let mut cfg = ShellLaunchConfig::production(ShellOptions::default());
+                cfg.recent_workspaces = Some(recent_svc.clone());
+                cfg.open_workspace = Some(Arc::new(move |root: &Path| {
+                    opened_capture.lock().unwrap().push(root.to_path_buf());
+                    if root == valid_dir_cb {
+                        Ok(LoadedWorkspaceLaunch {
+                            canonical_root: valid_dir_cb.clone(),
+                            backend: loaded_backend.clone(),
+                            restored: RestoredWorkspaceState::default(),
+                            on_persist_state: None,
+                        })
+                    } else {
+                        Err("ruta ausente".into())
+                    }
+                }));
+
+                let view_slot: Arc<Mutex<Option<Entity<NexoShellView>>>> =
+                    Arc::new(Mutex::new(None));
+                let view_capture = Arc::clone(&view_slot);
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let view = cx.new(|cx| NexoShellView::new_with_config(cfg, window, cx));
+                            *view_capture.lock().unwrap() = Some(view.clone());
+                            view
+                        },
+                    )
+                    .expect("open offscreen welcome window");
+
+                let view = view_slot.lock().unwrap().take().expect("view created");
+                let any_window: gpui::AnyWindowHandle = window.into();
+                let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+
+                cx.spawn(async move |cx| {
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let loaded = cx
+                            .update(|cx| !view.read(cx).recent_state.loading)
+                            .unwrap_or(false);
+                        if loaded {
+                            break;
+                        }
+                    }
+
+                    // Attempting to open missing entry reports error cleanly & keeps state safe, then forget removes it.
+                    let _ = window.update(cx, |shell, _, cx| {
+                        let missing = shell.recent_state.items[0].clone();
+                        assert!(!missing.available);
+                        shell.open_recent_workspace(&missing, cx);
+                        assert!(shell.welcome_open_error.is_some());
+                        shell.forget_recent_entry(missing.path, cx);
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let forgotten = cx
+                            .update(|cx| {
+                                let st = &view.read(cx).recent_state;
+                                !st.loading && st.items.len() == 1
+                            })
+                            .unwrap_or(false);
+                        if forgotten {
+                            break;
+                        }
+                    }
+
+                    // Activate valid recent workspace -> switches cleanly.
+                    let _ = window.update(cx, |shell, _, cx| {
+                        let valid = shell.recent_state.items[0].clone();
+                        assert!(valid.available);
+                        shell.open_recent_workspace(&valid, cx);
+                    });
+                    let _ = cx.update_window(any_window, |_, window, cx| window.draw(cx));
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                        let switched = cx
+                            .update(|cx| view.read(cx).backend.is_some())
+                            .unwrap_or(false);
+                        if switched {
+                            break;
+                        }
+                    }
+
+                    let summary = cx
+                        .update(|cx| {
+                            let s = view.read(cx);
+                            RecentGpuiSummary {
+                                remaining: s.recent_state.items.len(),
+                                has_backend: s.backend.is_some(),
+                                workspace_name: s.workspace_display_name().to_string(),
+                                open_calls: opened_paths.lock().unwrap().len(),
+                            }
+                        })
+                        .unwrap();
+                    *result_capture.lock().unwrap() = Some(summary);
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
+            });
+
+        let _ = std::fs::remove_dir_all(&valid_dir);
+        assert_eq!(
+            result_slot.lock().unwrap().as_ref(),
+            Some(&RecentGpuiSummary {
+                remaining: 1,
+                has_backend: true,
+                workspace_name: "reopened-ws".to_string(),
+                open_calls: 1,
             })
         );
     }

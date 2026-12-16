@@ -20,6 +20,7 @@ pub mod gpui_editor;
 pub mod gpui_shell;
 pub mod gpui_terminal;
 pub mod palette;
+pub mod recent_ui;
 pub mod search;
 pub mod shell;
 pub mod syntax;
