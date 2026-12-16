@@ -1,0 +1,3 @@
+# A-022 — Revisión de la entrega
+
+Codex verificó los cinco hashes de Submit e integró 7998a9eab5c2ff467fbcbbaf23e8bdb0adf3de77. Los archivos explorer.rs, gpui_shell.rs y palette.rs coinciden con la exportación comprobada, una vez normalizados los finales de línea. Codex ejecutó 117 pruebas de nexo-ui en esa exportación, incluida la regresión de Quick Open, revalidación, conservación de instantánea ante error, cancelación del watcher, divisores por teclado y foco de Settings. Antigravity reportó 125 pruebas sobre su entrega con Emmet. La aprobación está registrada y el propietario conserva el turno de Release.
