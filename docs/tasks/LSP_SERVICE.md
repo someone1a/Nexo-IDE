@@ -35,7 +35,7 @@ Para Angular, validar navegación desde templateUrl hacia la plantilla externa y
 
 ## Coordinación con Antigravity
 
-Se solicita revisión independiente de C-032-S04 en b6f819c para validar conversiones, respuestas obsoletas y los cuatro resultados del adaptador antes de incorporarlo al servicio de producción. C-023 habilita C-032. A-032 requiere también A-031.
+C-032-S04, C-032-S05 y C-032-S06 están DONE. C-032-S07 aportó la prueba con Angular real y sigue en REVIEW. Para llegar a A-032, C-023 habilita el ensamblaje de C-032. El ensamblaje debe conectar perfiles explícitos al trabajador, asociar documentos y tickets al workspace activo y cancelar sus sesiones al cerrarlo. A-032 depende de C-032 según su ficha. C-033 valida el conjunto con A-031.
 
 Para el cableado visual, confirmar con Antigravity el dueño y turno de edición de crates/ui/src/gpui_shell.rs y crates/ui/src/editor.rs antes de reservar. La tarea de UI debe incluir las rutas exactas que vaya a editar. Si la composición requiere un cambio de Codex en alguna de ellas, registrar antes el traspaso de esa ruta en una ficha y esperar a que quede libre. Codex prepara el servicio y su composición en app; Antigravity conserva la interacción de completion, hover, diagnósticos y navegación en GPUI. crates/lsp/src/editor.rs pertenece al adaptador de Codex.
 
