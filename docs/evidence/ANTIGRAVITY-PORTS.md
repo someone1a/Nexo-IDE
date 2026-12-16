@@ -11,3 +11,9 @@ Las siete copias están en C:/Users/carra/.gemini/antigravity/brain/646d20af-137
 7. A-031 Git. La copia expone git_ui.rs y consume el contrato. C-031 y A-030 siguen siendo los gates para incorporar la interfaz.
 
 A-024 y A-025 comparten gpui_shell.rs. Portar una entrega a la vez en esa ruta y verificar su delta sobre el HEAD resultante. A-024 ya reservó editor.rs y lib.rs. A-027 espera el Release de A-024 en esas rutas y vuelve a validar el delta sobre el resultado. El hunk de lib.rs requiere reconciliar el nuevo registro de Formatter. Conservar el candidato anterior hasta disponer de un conjunto integrado y validado.
+
+## Reanudación del 16 de diciembre
+
+A-024 ya estaba en cbe075b y se liberó tras cotejar los siete hashes congelados. C-024-S02 corrigió el guardado y dejó gpui_shell.rs libre. A-025 sometió una lista de rutas concatenadas y congeló solo la ficha. Se preservó su código en target/a025-manifest-recovery con hashes y un delta A-025.patch. Se cotejó su aplicación con git apply --cached --check. Reentregar usando el arreglo PowerShell -Paths @('ruta1','ruta2') y verificar cada ruta por separado antes de escribir o entregar. La ficha permanece en su reserva original. El gate de C-025-S01 sigue vigente.
+
+El delta de A-027 se ajustó por fusión de tres vías tras Formatter y quedó en target/antigravity-a027-after-formatter/A-027.patch. Aplica al índice de 37e9a47. Conserva el registro del módulo Formatter. Revalidar tras integrar A-025 porque ambos cambios registran módulos en lib.rs.
