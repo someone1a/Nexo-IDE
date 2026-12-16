@@ -17,3 +17,9 @@ A-024 y A-025 comparten gpui_shell.rs. Portar una entrega a la vez en esa ruta y
 A-024 ya estaba en cbe075b y se liberó tras cotejar los siete hashes congelados. C-024-S02 corrigió el guardado y dejó gpui_shell.rs libre. A-025 sometió una lista de rutas concatenadas y congeló solo la ficha. Se preservó su código en target/a025-manifest-recovery con hashes y un delta A-025.patch. Se cotejó su aplicación con git apply --cached --check. Reentregar usando el arreglo PowerShell -Paths @('ruta1','ruta2') y verificar cada ruta por separado antes de escribir o entregar. La ficha permanece en su reserva original. El gate de C-025-S01 sigue vigente.
 
 El delta de A-027 se ajustó por fusión de tres vías tras Formatter y quedó en target/antigravity-a027-after-formatter/A-027.patch. Aplica al índice de 37e9a47. Conserva el registro del módulo Formatter. Revalidar tras integrar A-025 porque ambos cambios registran módulos en lib.rs.
+
+## Reentrega de A-025
+
+El nuevo manifiesto contiene los cinco archivos esperados. Codex cotejó sus hashes y verificó que el parche preservado se puede invertir limpiamente sobre la entrega. Commit e20284e86339bceebef230177e5b525e5f8fb3a4. La evidencia congelada de Antigravity conserva las 116 pruebas y Clippy. A-025 sigue en REVIEW por C-025-S01 y la reserva está disponible para Release. La ficha de hash se actualizará tras liberar sus rutas.
+
+El delta de A-027 se fusionó sin conflictos sobre ese commit, en target/antigravity-a027-after-recents/A-027.patch. SHA-256 A29016F54D140F5732C7A347A73F2E7245A0462DCD73A15054F35F1468005210. git apply --cached --check aprobó. Mantiene ambos registros, Formatter y Recientes, y solo toca editor.rs, gpui_editor.rs y lib.rs. A-027 sigue READY.
