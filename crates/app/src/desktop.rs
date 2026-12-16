@@ -16,6 +16,7 @@ use nexo_ui::explorer::{
     OpenedWorkspaceFile, SaveFailure, SaveOutcome, WorkspaceBackend, WorkspaceEntry,
     WorkspaceEntryKind, WorkspaceTreeUpdate, WorkspaceTreeWatch, next_workspace_id,
 };
+use nexo_ui::live_server_ui::{LivePreviewBackend, LivePreviewHandle};
 use nexo_ui::search::{
     GlobalSearchError, GlobalSearchHit, GlobalSearchRequest, GlobalSearchSummary,
     WorkspaceSearchBackend, send_hit_cancellable,
@@ -123,7 +124,46 @@ impl DesktopWorkspace {
     }
 }
 
+struct DesktopLivePreview(LiveServer);
+
+impl LivePreviewHandle for DesktopLivePreview {
+    fn port(&self) -> u16 {
+        self.0.port()
+    }
+
+    fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    fn running(&self) -> bool {
+        self.0.running()
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    fn stop(self: Box<Self>) -> io::Result<()> {
+        let Self(server) = *self;
+        server.stop()
+    }
+}
+
+impl LivePreviewBackend for DesktopWorkspace {
+    fn start_live_preview(
+        &self,
+        port: u16,
+    ) -> io::Result<(WorkspaceId, Box<dyn LivePreviewHandle>)> {
+        let (workspace, server) = DesktopWorkspace::start_live_preview(self, port)?;
+        Ok((workspace, Box::new(DesktopLivePreview(server))))
+    }
+}
+
 impl WorkspaceBackend for DesktopWorkspace {
+    fn live_preview_backend(&self) -> Option<&dyn LivePreviewBackend> {
+        Some(self)
+    }
+
     fn workspace_id(&self) -> WorkspaceId {
         self.id
     }
@@ -431,7 +471,11 @@ mod tests {
         let first = DesktopWorkspace::open(first.path(), first.path().join("state.json")).unwrap();
         let second =
             DesktopWorkspace::open(second.path(), second.path().join("state.json")).unwrap();
-        let (owner, preview) = first.start_live_preview(0).unwrap();
+        let (owner, preview) = first
+            .live_preview_backend()
+            .unwrap()
+            .start_live_preview(0)
+            .unwrap();
         assert_eq!(owner, first.workspace_id());
         assert_ne!(owner, second.workspace_id());
         let port = preview.port();
@@ -454,10 +498,14 @@ mod tests {
                 .starts_with("first workspace")
         );
         assert!(
-            matches!(second.start_live_preview(port), Err(error) if error.kind() == io::ErrorKind::AddrInUse)
+            matches!(second.live_preview_backend().unwrap().start_live_preview(port), Err(error) if error.kind() == io::ErrorKind::AddrInUse)
         );
         preview.stop().unwrap();
-        let (owner, replacement) = second.start_live_preview(port).unwrap();
+        let (owner, replacement) = second
+            .live_preview_backend()
+            .unwrap()
+            .start_live_preview(port)
+            .unwrap();
         assert_eq!(owner, second.workspace_id());
         replacement.stop().unwrap();
     }
