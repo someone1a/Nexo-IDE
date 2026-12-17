@@ -15,6 +15,7 @@ use gpui::{
 use nexo_contracts::DocumentId;
 
 use crate::editor::EditorModel;
+use crate::emmet_popup_ui::{EmmetPopupState, render_emmet_popup_with_click};
 use crate::explorer::WorkspaceBackend;
 use crate::path_completion_ui::{
     ApplyPathOutcome, PathCompletionState, PathQueryIdentity, extract_relative_path_prefix,
@@ -58,6 +59,7 @@ actions!(
         Undo,
         Redo,
         ToggleComment,
+        TriggerCompletion,
         DismissPathCompletion,
     ]
 );
@@ -97,6 +99,7 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-z", Redo, ctx),
         KeyBinding::new("ctrl-y", Redo, ctx),
         KeyBinding::new("ctrl-/", ToggleComment, ctx),
+        KeyBinding::new("ctrl-space", TriggerCompletion, ctx),
         KeyBinding::new("escape", DismissPathCompletion, ctx),
     ]);
 }
@@ -131,6 +134,7 @@ pub struct EditorView {
     document_id: DocumentId,
     doc_generation: u64,
     pub path_completion: PathCompletionState,
+    pub emmet_popup: EmmetPopupState,
 }
 
 impl EditorView {
@@ -150,6 +154,7 @@ impl EditorView {
             document_id: DocumentId(0),
             doc_generation: 0,
             path_completion: PathCompletionState::default(),
+            emmet_popup: EmmetPopupState::default(),
         }
     }
 
@@ -169,6 +174,7 @@ impl EditorView {
             document_id: DocumentId(0),
             doc_generation: 0,
             path_completion: PathCompletionState::default(),
+            emmet_popup: EmmetPopupState::default(),
         }
     }
 
@@ -186,6 +192,7 @@ impl EditorView {
     ) {
         if self.workspace_epoch != workspace_epoch || self.document_id != document_id {
             self.path_completion.cancel_for_workspace_switch();
+            self.emmet_popup.dismiss();
         }
         self.path_backend = backend;
         self.workspace_epoch = workspace_epoch;
@@ -209,6 +216,37 @@ impl EditorView {
         self.path_completion.dismiss();
         cx.notify();
         true
+    }
+
+    pub fn dismiss_emmet_popup_if_open(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.emmet_popup.open {
+            return false;
+        }
+        self.emmet_popup.dismiss();
+        cx.notify();
+        true
+    }
+
+    pub fn refresh_emmet_popup(&mut self) {
+        if self.model.is_read_only() {
+            self.emmet_popup.dismiss();
+            return;
+        }
+        let text = self.model.text();
+        let cursor = self.model.cursor_byte().min(text.len());
+        if !text.is_char_boundary(cursor) {
+            self.emmet_popup.dismiss();
+            return;
+        }
+        let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+        let line_before = &text[line_start..cursor];
+        self.emmet_popup.refresh_from_line(
+            line_before,
+            self.web_lang,
+            self.model.has_active_ime(),
+            !self.model.selection_range().is_empty(),
+            self.path_completion.open,
+        );
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -290,6 +328,7 @@ impl EditorView {
 
     fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
         self.path_completion.dismiss();
+        self.emmet_popup.dismiss();
         let rows = self.viewport_lines();
         self.model.ensure_cursor_visible(rows);
         cx.notify();
@@ -299,6 +338,7 @@ impl EditorView {
         let rows = self.viewport_lines();
         self.model.ensure_cursor_visible(rows);
         self.maybe_query_path_completion(cx);
+        self.refresh_emmet_popup();
         cx.notify();
     }
 
@@ -344,6 +384,11 @@ impl EditorView {
                     Some(items) => {
                         view.path_completion
                             .accept_response(serial, live_id, ime, items);
+                        if view.path_completion.open {
+                            view.emmet_popup.dismiss();
+                        } else {
+                            view.refresh_emmet_popup();
+                        }
                     }
                     None => {
                         if view
@@ -416,6 +461,8 @@ impl EditorView {
             .model
             .replace_ranges_bytes(expected_revision, replacements)?;
         if count > 0 {
+            self.emmet_popup.dismiss();
+            self.path_completion.dismiss();
             let rows = self.viewport_lines();
             self.model.ensure_cursor_visible(rows);
             cx.notify();
@@ -436,15 +483,117 @@ impl EditorView {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_completion.open
-            && !self.model.has_active_ime()
-            && self.accept_selected_path_completion(cx)
-        {
-            return;
+        if !self.model.has_active_ime() {
+            if self.path_completion.open && self.accept_selected_path_completion(cx) {
+                return;
+            }
+            if self.accept_selected_emmet_popup(cx) {
+                return;
+            }
         }
         if !self.model.is_read_only() && self.model.insert_newline_smart(self.web_lang).is_ok() {
             self.after_edit(cx);
         }
+    }
+
+    pub fn accept_emmet_at(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
+        if self.model.is_read_only()
+            || self.model.has_active_ime()
+            || self.path_completion.open
+            || !self.emmet_popup.open
+            || idx >= self.emmet_popup.suggestions.len()
+        {
+            return false;
+        }
+        self.emmet_popup.selected_idx = idx;
+        self.accept_selected_emmet_popup(cx)
+    }
+
+    pub fn accept_selected_emmet_popup(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.model.is_read_only()
+            || self.model.has_active_ime()
+            || self.path_completion.open
+            || !self.emmet_popup.open
+        {
+            return false;
+        }
+        let Some(selected) = self.emmet_popup.selected().cloned() else {
+            return false;
+        };
+        if self
+            .model
+            .expand_emmet_selected(self.web_lang, &selected.abbreviation)
+            .unwrap_or(false)
+        {
+            self.emmet_popup.dismiss();
+            self.after_edit(cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn trigger_completion(
+        &mut self,
+        _: &TriggerCompletion,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.is_read_only()
+            || self.model.has_active_ime()
+            || !self.model.selection_range().is_empty()
+        {
+            return;
+        }
+        let text = self.model.text();
+        let cursor = self.model.cursor_byte().min(text.len());
+        if text.is_char_boundary(cursor) {
+            let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+            let line_before = &text[line_start..cursor];
+            if extract_relative_path_prefix(line_before, self.web_lang).is_some()
+                && self.path_backend.is_some()
+            {
+                self.emmet_popup.dismiss();
+                self.maybe_query_path_completion(cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.refresh_emmet_popup();
+        cx.notify();
+    }
+
+    pub fn cursor_popup_origin(&self) -> (f32, f32) {
+        let Some(snap) = self.last_snapshot.as_ref() else {
+            return (56.0, 28.0);
+        };
+        let pos = self.model.cursor_position();
+        if pos.line < snap.visible_start {
+            return (56.0, 28.0);
+        }
+        let rel_row = pos.line - snap.visible_start;
+        let Some(shaped) = snap.lines.get(rel_row) else {
+            return (56.0, 28.0);
+        };
+        let span = self.model.line_span(pos.line);
+        let in_line = self
+            .model
+            .cursor_byte()
+            .saturating_sub(span.content.start)
+            .min(span.content.len());
+        let cursor_x = f32::from(snap.text_left - snap.bounds.left()) - self.model.scroll_x
+            + f32::from(shaped.x_for_index(in_line));
+        let max_x = (f32::from(snap.bounds.size.width) - 416.0).max(16.0);
+        let x = cursor_x.clamp(16.0, max_x);
+
+        let popup_h = 220.0f32;
+        let below_y = (rel_row + 1) as f32 * snap.line_height + 4.0;
+        let max_h = f32::from(snap.bounds.size.height);
+        let y = if below_y + popup_h > max_h && rel_row as f32 * snap.line_height > popup_h {
+            (rel_row as f32 * snap.line_height - popup_h - 4.0).max(4.0)
+        } else {
+            below_y.clamp(4.0, (max_h - 60.0).max(4.0))
+        };
+        (x, y)
     }
 
     fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
@@ -460,6 +609,20 @@ impl EditorView {
         {
             return;
         }
+        if !self.model.is_read_only()
+            && !self.model.has_active_ime()
+            && self.emmet_popup.open
+            && let Some(selected) = self.emmet_popup.selected().cloned()
+            && selected.abbreviation != self.emmet_popup.query
+            && self
+                .model
+                .expand_emmet_selected(self.web_lang, &selected.abbreviation)
+                .unwrap_or(false)
+        {
+            self.emmet_popup.dismiss();
+            self.after_edit(cx);
+            return;
+        }
         if !self.model.is_read_only() && self.model.insert_tab_smart(self.web_lang).is_ok() {
             self.after_edit(cx);
         }
@@ -471,7 +634,7 @@ impl EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dismiss_path_completion_if_open(cx) {
+        if !self.dismiss_path_completion_if_open(cx) && !self.dismiss_emmet_popup_if_open(cx) {
             cx.propagate();
         }
     }
@@ -492,6 +655,11 @@ impl EditorView {
             cx.notify();
             return;
         }
+        if self.emmet_popup.open {
+            self.emmet_popup.move_selection(-1);
+            cx.notify();
+            return;
+        }
         self.model.move_up(false);
         self.after_cursor_move(cx);
     }
@@ -499,6 +667,11 @@ impl EditorView {
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
         if self.path_completion.open {
             self.path_completion.move_selection(1);
+            cx.notify();
+            return;
+        }
+        if self.emmet_popup.open {
+            self.emmet_popup.move_selection(1);
             cx.notify();
             return;
         }
@@ -1158,6 +1331,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::trigger_completion))
             .on_action(cx.listener(Self::dismiss_path_completion))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1171,10 +1345,23 @@ impl Render for EditorView {
             .child(EditorCanvas {
                 editor: cx.entity(),
             })
-            .children(
+            .children({
+                let (px_x, px_y) = self.cursor_popup_origin();
                 render_path_completion_popup(&self.path_completion, &self.theme)
-                    .map(|popup| div().absolute().left(px(56.)).bottom(px(28.)).child(popup)),
-            )
+                    .or_else(|| {
+                        render_emmet_popup_with_click(
+                            &self.emmet_popup,
+                            &self.theme,
+                            Some(|idx| {
+                                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.accept_emmet_at(idx, cx);
+                                })
+                            }),
+                        )
+                    })
+                    .map(|popup| div().absolute().left(px(px_x)).top(px(px_y)).child(popup))
+            })
     }
 }
 
@@ -1605,6 +1792,97 @@ mod tests {
             });
             assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
             assert_eq!(editor.read(cx).model.text(), "div    ");
+        });
+    }
+
+    #[test]
+    fn gpui_emmet_popup_wires_editor_keyboard_navigation_selection_and_guards() {
+        run_in_gpui_editor_window(|editor, window, cx| {
+            // 1. Angular typing opens Emmet popup near cursor with expanded preview; Down selects ngfor, Tab expands atomically + Ctrl+Z undoes.
+            editor.update(cx, |view, cx| {
+                view.set_document_path(Some(Path::new("app.component.html")));
+                view.model = EditorModel::from_text("");
+                view.replace_text_in_range(None, "ng", window, cx);
+            });
+            let _ = window.draw(cx);
+            let (pop_x, pop_y) = editor.read(cx).cursor_popup_origin();
+            assert!(pop_x >= 16.0 && pop_y >= 4.0);
+            assert!(editor.read(cx).emmet_popup.open);
+            let rev_before_nav = editor.read(cx).model.revision();
+            assert!(
+                editor
+                    .read(cx)
+                    .emmet_popup
+                    .selected()
+                    .is_some_and(|s| s.expanded_preview.contains('<'))
+            );
+            assert!(window.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx));
+            assert!(window.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "ng");
+            assert_eq!(editor.read(cx).model.revision(), rev_before_nav);
+            assert_eq!(
+                editor
+                    .read(cx)
+                    .emmet_popup
+                    .selected()
+                    .map(|s| s.abbreviation.as_str()),
+                Some("ngfor")
+            );
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            assert!(editor.read(cx).model.text().starts_with("@for ("));
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+            assert_eq!(editor.read(cx).model.text(), "ng");
+
+            // 2. Escape closes Emmet popup cleanly, and Ctrl+Space reopens it.
+            assert!(editor.read(cx).emmet_popup.open);
+            assert!(window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx));
+            assert!(!editor.read(cx).emmet_popup.open);
+            assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-space").unwrap(), cx));
+            assert!(editor.read(cx).emmet_popup.open);
+
+            // 3. Enter accepts selected suggestion and Unicode + tab stops work safely.
+            editor.update(cx, |view, _cx| {
+                view.set_document_path(Some(Path::new("index.html")));
+                view.model = EditorModel::from_text("<span>☕</span> ul>li{🚀}+div");
+                view.model
+                    .set_cursor_byte("<span>☕</span> ul>li{🚀}+div".len(), false);
+                view.refresh_emmet_popup();
+            });
+            assert!(editor.read(cx).emmet_popup.open);
+            assert!(window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx));
+            let expanded = editor.read(cx).model.text().to_string();
+            assert!(expanded.starts_with("<span>☕</span> <ul>"));
+            assert!(expanded.contains("<li>🚀</li>"));
+            assert!(expanded.contains("<div></div>"));
+            let stop1 = editor.read(cx).model.cursor_byte();
+            assert!(window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx));
+            let stop2 = editor.read(cx).model.cursor_byte();
+            assert!(stop2 > stop1);
+
+            // 4. Click acceptance & Formatter replacement dismisses popup and clears stops.
+            editor.update(cx, |view, cx| {
+                view.set_document_path(Some(Path::new("app.component.html")));
+                view.model = EditorModel::from_text("ng");
+                view.model.set_cursor_byte(2, false);
+                view.refresh_emmet_popup();
+                assert!(view.accept_emmet_at(1, cx));
+            });
+            assert!(editor.read(cx).model.text().starts_with("@if ("));
+            editor.update(cx, |view, cx| {
+                view.refresh_emmet_popup();
+                let rev = view.model.revision();
+                let len = view.model.len_bytes();
+                let _ =
+                    view.replace_ranges_bytes(Some(rev), vec![(0..len, "<div></div>".into())], cx);
+                assert!(!view.emmet_popup.open);
+            });
+
+            // 5. Active IME composition suppresses popup.
+            editor.update(cx, |view, cx| {
+                view.model = EditorModel::from_text("");
+                view.replace_and_mark_text_in_range(None, "div", None, window, cx);
+            });
+            assert!(!editor.read(cx).emmet_popup.open);
         });
     }
 }

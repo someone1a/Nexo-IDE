@@ -14,6 +14,7 @@
 pub mod assets;
 pub mod editor;
 pub mod emmet;
+pub mod emmet_popup_ui;
 pub mod explorer;
 pub mod explorer_mutations_ui;
 pub mod formatter_ui;

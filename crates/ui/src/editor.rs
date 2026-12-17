@@ -648,84 +648,116 @@ impl EditorModel {
             if self.advance_pending_emmet_stop() {
                 return Ok(true);
             }
-            let pos = self.cursor_position();
-            let line_start = self.lines[pos.line].content.start;
-            let cursor_byte = self.head;
-            let line_before = &self.snapshot[line_start..cursor_byte];
-            if let Some((rel_range, abbr)) = extract_abbreviation_at_cursor(line_before, emmet_lang)
-            {
-                let base_indent: String = line_before
-                    .chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .collect();
-                let options = EmmetOptions {
-                    indent_unit: "    ".to_string(),
-                    base_indent,
-                    self_closing_slash: emmet_lang == EmmetLanguage::Jsx,
-                };
-                if let Ok(mut expansion) = expand_abbreviation(abbr, emmet_lang, &options) {
-                    if !options.base_indent.is_empty()
-                        && rel_range.start >= options.base_indent.len()
-                        && expansion.text.starts_with(&options.base_indent)
-                    {
-                        let trim = options.base_indent.len();
-                        expansion.text.drain(..trim);
-                        expansion.primary_cursor = expansion.primary_cursor.saturating_sub(trim);
-                        for stop in &mut expansion.tab_stops {
-                            *stop = stop.saturating_sub(trim);
-                        }
-                    }
-
-                    let (expanded_text, primary_cursor, tab_stops) =
-                        if self.line_ending == LineEnding::Crlf {
-                            remap_lf_to_crlf(
-                                &expansion.text,
-                                expansion.primary_cursor,
-                                &expansion.tab_stops,
-                            )
-                        } else {
-                            (
-                                expansion.text,
-                                expansion.primary_cursor,
-                                expansion.tab_stops,
-                            )
-                        };
-
-                    let doc_start = line_start + rel_range.start;
-                    let doc_end = cursor_byte;
-                    self.replace_range_bytes(doc_start..doc_end, &expanded_text)?;
-
-                    let new_len = self.snapshot.len();
-                    let next_cursor = (doc_start + primary_cursor).min(new_len);
-                    let snapped_cursor = if self.snapshot.is_char_boundary(next_cursor) {
-                        next_cursor
-                    } else {
-                        self.snap_byte_to_boundary(next_cursor)
-                    };
-                    self.set_cursor_byte(snapped_cursor, false);
-
-                    self.pending_emmet_start = doc_start;
-                    let doc_end_after = doc_start + expanded_text.len();
-                    self.pending_emmet_stops = tab_stops
-                        .into_iter()
-                        .filter_map(|rel| {
-                            let abs = doc_start + rel;
-                            (abs > snapped_cursor
-                                && abs <= doc_end_after
-                                && self.snapshot.is_char_boundary(abs))
-                            .then(|| PendingEmmetStop {
-                                bytes_from_end: new_len - abs,
-                                guard_suffix: self.snapshot[abs..].chars().take(8).collect(),
-                            })
-                        })
-                        .collect();
-                    return Ok(true);
-                }
+            if self.expand_emmet_at_cursor(emmet_lang, None)? {
+                return Ok(true);
             }
         }
 
         self.insert_tab()?;
         Ok(false)
+    }
+
+    /// Expands an explicit Emmet popup suggestion over the trailing abbreviation prefix at cursor
+    /// as one atomic transaction.
+    pub fn expand_emmet_selected(
+        &mut self,
+        lang: WebEditLanguage,
+        abbr: &str,
+    ) -> Result<bool, ServiceError> {
+        if self.read_only {
+            return Err(ServiceError::UnsupportedContent);
+        }
+        if self.has_active_ime() || !self.selection_range().is_empty() {
+            return Ok(false);
+        }
+        let Some(emmet_lang) = Self::emmet_language_for_web(lang) else {
+            return Ok(false);
+        };
+        self.expand_emmet_at_cursor(emmet_lang, Some(abbr))
+    }
+
+    fn expand_emmet_at_cursor(
+        &mut self,
+        emmet_lang: EmmetLanguage,
+        override_abbr: Option<&str>,
+    ) -> Result<bool, ServiceError> {
+        let pos = self.cursor_position();
+        let line_start = self.lines[pos.line].content.start;
+        let cursor_byte = self.head;
+        let line_before = &self.snapshot[line_start..cursor_byte];
+        let Some((rel_range, extracted)) = extract_abbreviation_at_cursor(line_before, emmet_lang)
+        else {
+            return Ok(false);
+        };
+        let abbr = override_abbr.unwrap_or(extracted);
+        let base_indent: String = line_before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let options = EmmetOptions {
+            indent_unit: "    ".to_string(),
+            base_indent,
+            self_closing_slash: emmet_lang == EmmetLanguage::Jsx,
+        };
+        let Ok(mut expansion) = expand_abbreviation(abbr, emmet_lang, &options) else {
+            return Ok(false);
+        };
+
+        if !options.base_indent.is_empty()
+            && rel_range.start >= options.base_indent.len()
+            && expansion.text.starts_with(&options.base_indent)
+        {
+            let trim = options.base_indent.len();
+            expansion.text.drain(..trim);
+            expansion.primary_cursor = expansion.primary_cursor.saturating_sub(trim);
+            for stop in &mut expansion.tab_stops {
+                *stop = stop.saturating_sub(trim);
+            }
+        }
+
+        let (expanded_text, primary_cursor, tab_stops) = if self.line_ending == LineEnding::Crlf {
+            remap_lf_to_crlf(
+                &expansion.text,
+                expansion.primary_cursor,
+                &expansion.tab_stops,
+            )
+        } else {
+            (
+                expansion.text,
+                expansion.primary_cursor,
+                expansion.tab_stops,
+            )
+        };
+
+        let doc_start = line_start + rel_range.start;
+        let doc_end = cursor_byte;
+        self.replace_range_bytes(doc_start..doc_end, &expanded_text)?;
+
+        let new_len = self.snapshot.len();
+        let next_cursor = (doc_start + primary_cursor).min(new_len);
+        let snapped_cursor = if self.snapshot.is_char_boundary(next_cursor) {
+            next_cursor
+        } else {
+            self.snap_byte_to_boundary(next_cursor)
+        };
+        self.set_cursor_byte(snapped_cursor, false);
+
+        self.pending_emmet_start = doc_start;
+        let doc_end_after = doc_start + expanded_text.len();
+        self.pending_emmet_stops = tab_stops
+            .into_iter()
+            .filter_map(|rel| {
+                let abs = doc_start + rel;
+                (abs > snapped_cursor
+                    && abs <= doc_end_after
+                    && self.snapshot.is_char_boundary(abs))
+                .then(|| PendingEmmetStop {
+                    bytes_from_end: new_len - abs,
+                    guard_suffix: self.snapshot[abs..].chars().take(8).collect(),
+                })
+            })
+            .collect();
+        Ok(true)
     }
 
     fn advance_pending_emmet_stop(&mut self) -> bool {
