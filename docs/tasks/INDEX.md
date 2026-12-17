@@ -57,7 +57,8 @@ Una ficha está READY cuando sus dependencias de implementación están DONE. Lo
 | [A-026-S01](A-026-S01.md) | Antigravity | DONE | [A-026](A-026.md) | 2 |
 | [A-027-S01](A-027-S01.md) | Antigravity | DONE | [C-020](C-020.md) | 2 |
 | [A-027](A-027.md) | Antigravity | DONE | [A-026](A-026.md), [A-027-S01](A-027-S01.md) | 2 |
-| [A-027-S02](A-027-S02.md) | Antigravity | REVIEW | [A-027](A-027.md), [A-028](A-028.md) | 2 |
+| [A-027-S02](A-027-S02.md) | Antigravity | DONE |[A-027](A-027.md), [A-028](A-028.md) | 2 |
+| [A-027-S03](A-027-S03.md) | Antigravity | READY | [A-027-S02](A-027-S02.md) | 2 |
 | [C-028](C-028.md) | Codex | DONE | [C-014](C-014.md) | 2 |
 | [C-028-S01](C-028-S01.md) | Codex | DONE | [C-014](C-014.md) | 2 |
 | [A-028](A-028.md) | Antigravity | DONE | [C-028](C-028.md), [C-022-S04](C-022-S04.md), [C-028-S01](C-028-S01.md) | 2 |
